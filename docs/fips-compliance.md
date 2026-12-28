@@ -177,7 +177,7 @@ Enable the `fips` feature in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-usg-est-client = { version = "2.2", features = ["fips"] }
+usg-est-client = { version = "3.0", features = ["fips"] }
 ```
 
 Or build with the feature flag:

@@ -91,7 +91,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-usg-est-client = { version = "2.2", features = ["revocation"] }
+usg-est-client = { version = "3.0", features = ["revocation"] }
 ```
 
 ---

@@ -63,7 +63,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-usg-est-client = "2.1"
+usg-est-client = "3.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -205,7 +205,7 @@ Control which features are compiled into your application:
 
 ```toml
 [dependencies]
-usg-est-client = { version = "2.1", default-features = false, features = ["csr-gen", "renewal"] }
+usg-est-client = { version = "3.0", default-features = false, features = ["csr-gen", "renewal"] }
 ```
 
 ### Available Features
@@ -425,7 +425,7 @@ Built with the excellent Rust cryptography ecosystem:
 
 This project is in active use. See [CHANGELOG.md](CHANGELOG.md) for version history.
 
-**Current Version**: 2.2.0
+**Current Version**: 3.0.0
 
 **Stability**: Core EST operations are stable and production-ready. Advanced features (HSM, renewal, metrics, revocation) are feature-gated and maturing.
 

@@ -29,10 +29,10 @@ The USG EST Client provides comprehensive metrics collection for monitoring EST 
 
 ```toml
 [dependencies]
-usg-est-client = { version = "2.1", features = ["metrics"] }
+usg-est-client = { version = "3.0", features = ["metrics"] }
 
 # For Prometheus/OpenTelemetry export
-usg-est-client = { version = "2.1", features = ["metrics", "metrics-prometheus"] }
+usg-est-client = { version = "3.0", features = ["metrics", "metrics-prometheus"] }
 ```
 
 ## Basic Metrics Collection

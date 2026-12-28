@@ -7,10 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Dependency update with breaking changes: the next release is 3.0.0. Read the
-**BREAKING** entries before upgrading, above all if you use the `validation`,
-`revocation`, `dod-pki` or `fips` feature or `BootstrapClient`, or depend on the type
-of the generated CSR key.
+## [3.0.0] - 2026-12-28
+
+Dependency update with breaking changes. Read the **BREAKING** entries before
+upgrading, above all if you use the `validation`, `revocation`, `dod-pki` or `fips`
+feature or `BootstrapClient`, or depend on the type of the generated CSR key.
 
 Read them too if you use the bootstrap mode of `EstClient`, an `http` server URL or a
 server that redirects.
@@ -907,7 +908,8 @@ fingerprint hashing, and EnvelopedData decryption.
 
 ---
 
-[Unreleased]: https://github.com/192d-Wing/usg-est-client/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/192d-Wing/usg-est-client/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/192d-Wing/usg-est-client/compare/v2.2.0...v3.0.0
 [2.2.0]: https://github.com/192d-Wing/usg-est-client/compare/v2.1.3...v2.2.0
 [2.1.3]: https://github.com/192d-Wing/usg-est-client/compare/v2.1.2...v2.1.3
 [1.0.1]: https://github.com/192d-Wing/usg-est-client/compare/v1.0.0...v1.0.1
