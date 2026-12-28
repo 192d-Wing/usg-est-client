@@ -36,7 +36,7 @@ Automated certificate enrollment for Department of Defense Windows systems using
 | Requirement | Status | Achievement |
 |------------|--------|-------------|
 | **FIPS 140-2** | ✅ COMPLIANT | OpenSSL FIPS module (Cert #4282) |
-| **DoD PKI** | ✅ COMPLIANT | Root CA 2-6, CAC/PIV support |
+| **DoD PKI** | ✅ COMPLIANT | Root CA 3 to 6, CAC/PIV support |
 | **NIST 800-53** | ✅ 76% SATISFIED | 30 controls implemented |
 | **STIG V5R3** | ✅ 92% COMPLIANT | 100% CAT I compliance |
 | **EO 14028** | ✅ COMPLIANT | Full SBOM provided |
@@ -396,13 +396,11 @@ Dependencies Audited: 100%   ✅
 
 ### 🔧 Production-Ready Configuration
 
-**DoD Hardened Configuration**
+**DoD Hardened Configuration** (for the Windows service)
 
-- 400+ lines of security-focused configuration
-- FIPS enforcement enabled
-- TLS 1.2+ mandatory
-- DoD PKI Root CA 2-6 integration
-- Inline security documentation
+- HTTPS only, and a CA bundle of the deployment (for example DoD Root CA 3 to 6)
+- RSA 3072 keys in Windows CNG, renewal 30 days before expiry
+- Lists what it does not configure: FIPS, DoD policy, revocation, logging, monitoring
 
 **STIG Validation Script**
 
@@ -700,7 +698,7 @@ Dependencies Audited: 100%   ✅
 | **NIST 800-30** | Risk assessment | ✅ COMPLIANT | SAR Section 5 (LOW risk) |
 | **STIG V5R3** | Hardening requirements | ✅ 92% COMPLIANT | STIG Checklist (65/71) |
 | **EO 14028** | SBOM requirement | ✅ COMPLIANT | SPDX 2.3, CycloneDX 1.5 |
-| **DoD 8570.01-M** | PKI requirements | ✅ COMPLIANT | DoD Root CA 2-6, CAC/PIV |
+| **DoD 8570.01-M** | PKI requirements | ✅ COMPLIANT | DoD Root CA 3 to 6, CAC/PIV |
 | **CNSSI 1253** | Crypto requirements | ✅ COMPLIANT | Suite B algorithms |
 
 **Overall Compliance:** ✅ EXCELLENT

@@ -25,7 +25,7 @@
 //!
 //! Commands:
 //!   enroll    Perform certificate enrollment
-//!   renew     Force certificate renewal
+//!   renew     Renew a certificate that is due
 //!   status    Show current certificate status
 //!   check     Verify EST server connectivity
 //!   export    Export certificate to file
@@ -49,7 +49,10 @@
 //!
 //! ```bash
 //! # Enroll with default configuration
-//! est-enroll enroll
+//! est-enroll enroll --key-file machine.key --cert-file machine.pem
+//!
+//! # Renew that certificate when it is due, with a new key
+//! est-enroll renew --key-file machine.key --cert-file machine.pem --new-key
 //!
 //! # Check server connectivity
 //! est-enroll check --server https://est.example.com
@@ -64,9 +67,17 @@
 //! est-enroll diagnose --server https://est.example.com
 //! ```
 
+#[path = "est_enroll/files.rs"]
+mod files;
+
 use clap::{Parser, Subcommand};
+use files::CertificateFiles;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use usg_est_client::EnrollmentResultV2;
+use usg_est_client::auto_enroll::AutoEnrollConfig;
+use usg_est_client::csr::CsrBuilder;
 
 /// EST Enrollment Command-Line Tool
 #[derive(Parser)]
@@ -104,7 +115,10 @@ struct Cli {
 enum Commands {
     /// Perform certificate enrollment
     Enroll {
-        /// Force enrollment even if certificate exists
+        #[command(flatten)]
+        files: FileArgs,
+
+        /// Replace the key and certificate files if they exist
         #[arg(short, long)]
         force: bool,
 
@@ -118,11 +132,14 @@ enum Commands {
 
         /// Subject Alternative Names (IP)
         #[arg(long = "san-ip", value_name = "IP")]
-        san_ip: Vec<String>,
+        san_ip: Vec<IpAddr>,
     },
 
-    /// Force certificate renewal
+    /// Renew a certificate that is due
     Renew {
+        #[command(flatten)]
+        files: FileArgs,
+
         /// Force renewal even if not due
         #[arg(short, long)]
         force: bool,
@@ -232,6 +249,17 @@ enum Commands {
     },
 }
 
+#[derive(clap::Args)]
+struct FileArgs {
+    /// Private key file (PEM, not encrypted)
+    #[arg(long, value_name = "PATH")]
+    key_file: PathBuf,
+
+    /// Certificate file (PEM), with the other certificates that the server sends
+    #[arg(long, value_name = "PATH")]
+    cert_file: PathBuf,
+}
+
 #[derive(Subcommand)]
 enum ConfigAction {
     /// Validate configuration file
@@ -333,6 +361,7 @@ fn main() -> ExitCode {
 async fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match &cli.command {
         Commands::Enroll {
+            files,
             force,
             common_name,
             san_dns,
@@ -340,6 +369,7 @@ async fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             cmd_enroll(
                 &cli,
+                files,
                 *force,
                 common_name.clone(),
                 san_dns.clone(),
@@ -347,7 +377,11 @@ async fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             )
             .await
         }
-        Commands::Renew { force, new_key } => cmd_renew(&cli, *force, *new_key).await,
+        Commands::Renew {
+            files,
+            force,
+            new_key,
+        } => cmd_renew(&cli, files, *force, *new_key).await,
         Commands::Status { detailed, format } => cmd_status(&cli, *detailed, *format).await,
         Commands::Check {
             test_auth,
@@ -387,17 +421,198 @@ async fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 // Command Implementations
 // ============================================================================
 
+/// Say that the key will not be where the configuration asks for it.
+fn warn_cng_provider(config: &AutoEnrollConfig) {
+    if config.storage.cng_provider.is_some() {
+        eprintln!(
+            "Warning: est-enroll ignores storage.cng_provider and makes the key in software. \
+             Only the Windows service uses it."
+        );
+    }
+}
+
+/// The certificate request that the `[certificate]` section describes. The keys are ECDSA
+/// P-384, whatever `certificate.key.algorithm` says.
+fn certificate_request(config: &AutoEnrollConfig) -> CsrBuilder {
+    use usg_est_client::auto_enroll::{ExtendedKeyUsage, KeyUsage};
+
+    let certificate = &config.certificate;
+    let mut builder = CsrBuilder::new().common_name(&certificate.common_name);
+    if let Some(ref organization) = certificate.organization {
+        builder = builder.organization(organization);
+    }
+    if let Some(ref unit) = certificate.organizational_unit {
+        builder = builder.organizational_unit(unit);
+    }
+    if let Some(ref country) = certificate.country {
+        builder = builder.country(country);
+    }
+    if let Some(ref state) = certificate.state {
+        builder = builder.state(state);
+    }
+    if let Some(ref locality) = certificate.locality {
+        builder = builder.locality(locality);
+    }
+    if let Some(ref san) = certificate.san {
+        builder = san.dns.iter().fold(builder, CsrBuilder::san_dns);
+        builder = san.ip.iter().copied().fold(builder, CsrBuilder::san_ip);
+        builder = san.email.iter().fold(builder, CsrBuilder::san_email);
+        builder = san.uri.iter().fold(builder, CsrBuilder::san_uri);
+    }
+    if let Some(ref extensions) = certificate.extensions {
+        for usage in &extensions.key_usage {
+            builder = match usage {
+                KeyUsage::DigitalSignature => builder.key_usage_digital_signature(),
+                KeyUsage::KeyEncipherment => builder.key_usage_key_encipherment(),
+                KeyUsage::KeyAgreement => builder.key_usage_key_agreement(),
+                _ => builder, // refused by AutoEnrollConfig::validate
+            };
+        }
+        for usage in &extensions.extended_key_usage {
+            builder = match usage {
+                ExtendedKeyUsage::ClientAuth => builder.extended_key_usage_client_auth(),
+                ExtendedKeyUsage::ServerAuth => builder.extended_key_usage_server_auth(),
+                _ => builder, // refused by AutoEnrollConfig::validate
+            };
+        }
+    }
+    builder
+}
+
+/// Private key files need access rights that this program can set and check.
+fn require_key_files() -> Result<(), Box<dyn std::error::Error>> {
+    if cfg!(unix) {
+        Ok(())
+    } else {
+        Err(
+            "est-enroll saves private keys on Linux and macOS only. On Windows, use the service \
+             est-autoenroll-service, which keeps them in the key store"
+                .into(),
+        )
+    }
+}
+
+/// A request for the same subject, names and usages as this certificate (RFC 7030 Section
+/// 4.2.2). The CA may have changed what the configuration asked for.
+fn renewal_request(
+    certificate: &x509_cert::Certificate,
+    key: &rcgen::KeyPair,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use const_oid::db::{rfc5280, rfc5912};
+    use der::{Any, Decode, Encode, asn1::BitString, asn1::SetOfVec};
+    use rcgen::{PublicKeyData, SigningKey};
+    use x509_cert::{attr::Attribute, request, spki};
+
+    let algorithm = key.algorithm();
+    let oid = if *algorithm == rcgen::PKCS_ECDSA_P384_SHA384 {
+        rfc5912::ECDSA_WITH_SHA_384
+    } else if *algorithm == rcgen::PKCS_ECDSA_P256_SHA256 {
+        rfc5912::ECDSA_WITH_SHA_256
+    } else {
+        return Err("Only ECDSA P-256 and P-384 keys can be used again: use --new-key".into());
+    };
+
+    let copied = [
+        rfc5280::ID_CE_SUBJECT_ALT_NAME,
+        rfc5280::ID_CE_KEY_USAGE,
+        rfc5280::ID_CE_EXT_KEY_USAGE,
+    ];
+    let current = certificate.tbs_certificate();
+    let extensions: Vec<_> = current
+        .extensions()
+        .into_iter()
+        .flatten()
+        .filter(|extension| copied.contains(&extension.extn_id))
+        .cloned()
+        .collect();
+    let mut attributes = SetOfVec::new();
+    if !extensions.is_empty() {
+        let value = Any::from_der(&extensions.to_der()?)?;
+        attributes.insert(Attribute {
+            oid: rfc5912::ID_EXTENSION_REQ,
+            values: SetOfVec::try_from(vec![value])?,
+        })?;
+    }
+    let info = request::CertReqInfo {
+        version: request::Version::V1,
+        subject: current.subject().clone(),
+        public_key: spki::SubjectPublicKeyInfoOwned::from_der(&key.subject_public_key_info())?,
+        attributes,
+    };
+    let signature = key.sign(&info.to_der()?)?;
+    let request = request::CertReq {
+        info,
+        algorithm: spki::AlgorithmIdentifierOwned {
+            oid,
+            parameters: None,
+        },
+        signature: BitString::from_bytes(&signature)?,
+    };
+    Ok(request.to_der()?)
+}
+
+/// Save an issued certificate, or say how to go on.
+fn finish(
+    result: EnrollmentResultV2,
+    files: &CertificateFiles,
+    paths: &FileArgs,
+    is_new_key: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use der::{Encode, EncodePem};
+
+    let (certificate, intermediates) = match result {
+        EnrollmentResultV2::Issued {
+            certificate,
+            intermediates,
+        } => (certificate, intermediates),
+        EnrollmentResultV2::Pending { retry_after } => {
+            println!("Pending - approval required");
+            println!("  Retry after: {} seconds", retry_after.as_secs());
+            println!("Then run the same command again: it uses the same private key.");
+            return Ok(());
+        }
+    };
+    // A working certificate must not be replaced by one that is useless.
+    if seconds_left(&certificate)? <= 0 {
+        return Err("The server issued a certificate that has expired. It is not saved".into());
+    }
+    let mut pem = String::new();
+    for certificate in std::iter::once(&*certificate).chain(&intermediates) {
+        pem.push_str(&certificate.to_pem(der::pem::LineEnding::LF)?);
+    }
+    files.install(&pem, is_new_key)?;
+
+    println!("Certificate issued successfully!");
+    println!(
+        "  Thumbprint: {}",
+        compute_thumbprint(&certificate.to_der()?)
+    );
+    if let Some(cn) = get_certificate_cn(&certificate) {
+        println!("  Subject: {}", cn);
+    }
+    println!("  Private key: {}", paths.key_file.display());
+    println!("  Certificate: {}", paths.cert_file.display());
+    Ok(())
+}
+
+const INTERRUPTED: &str = "Finished the installation of the last run, which was interrupted.";
+
 async fn cmd_enroll(
     cli: &Cli,
+    paths: &FileArgs,
     force: bool,
     common_name: Option<String>,
     san_dns: Vec<String>,
-    san_ip: Vec<String>,
+    san_ip: Vec<IpAddr>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use usg_est_client::auto_enroll::ConfigLoader;
 
+    require_key_files()?;
+
     if cli.dry_run {
         println!("DRY RUN: Would perform certificate enrollment");
+        println!("  Private key: {}", paths.key_file.display());
+        println!("  Certificate: {}", paths.cert_file.display());
         println!("  Force: {}", force);
         if let Some(ref cn) = common_name {
             println!("  Common Name: {}", cn);
@@ -427,30 +642,36 @@ async fn cmd_enroll(
         config.certificate.common_name = cn.clone();
     }
     if !san_dns.is_empty() || !san_ip.is_empty() {
-        use std::net::IpAddr;
-
-        let ip_addrs: Vec<IpAddr> = san_ip.iter().filter_map(|s| s.parse().ok()).collect();
-
-        if let Some(ref mut san) = config.certificate.san {
-            if !san_dns.is_empty() {
-                san.dns = san_dns.clone();
-            }
-            if !ip_addrs.is_empty() {
-                san.ip = ip_addrs;
-            }
-        } else {
-            config.certificate.san = Some(usg_est_client::auto_enroll::SanConfig {
-                dns: san_dns,
-                ip: ip_addrs,
-                email: vec![],
-                uri: vec![],
-                include_ip: false,
-            });
+        let san = config.certificate.san.get_or_insert_default();
+        if !san_dns.is_empty() {
+            san.dns = san_dns;
+        }
+        if !san_ip.is_empty() {
+            san.ip = san_ip;
         }
     }
 
     // Validate configuration
     config.validate()?;
+
+    let (files, is_finished) = CertificateFiles::open(&paths.key_file, &paths.cert_file)?;
+    if is_finished {
+        println!("{INTERRUPTED}");
+        if !force {
+            return Ok(());
+        }
+    }
+    if !force && files.exist() {
+        return Err(format!(
+            "{} or {} exists. Use 'est-enroll renew' to renew the certificate, or --force to \
+             replace both files",
+            paths.key_file.display(),
+            paths.cert_file.display()
+        )
+        .into());
+    }
+
+    warn_cng_provider(&config);
 
     println!("Starting certificate enrollment...");
     println!("  Server: {}", config.server.url);
@@ -467,73 +688,36 @@ async fn cmd_enroll(
     let ca_certs = client.get_ca_certs().await?;
     println!("  Retrieved {} CA certificate(s)", ca_certs.len());
 
-    // Build CSR
-    #[cfg(feature = "csr-gen")]
-    {
-        use usg_est_client::csr::CsrBuilder;
+    let key = files.new_key()?;
+    let csr = certificate_request(&config).build_with_key(&key)?;
 
-        let mut builder = CsrBuilder::new().common_name(&config.certificate.common_name);
+    println!("Submitting enrollment request...");
+    let result = client.simple_enroll_v2(&csr).await?;
+    finish(result, &files, paths, true)
+}
 
-        if let Some(ref org) = config.certificate.organization {
-            builder = builder.organization(org);
-        }
-        if let Some(ref ou) = config.certificate.organizational_unit {
-            builder = builder.organizational_unit(ou);
-        }
-
-        // Add SANs
-        if let Some(ref san) = config.certificate.san {
-            for dns in &san.dns {
-                builder = builder.san_dns(dns);
-            }
-        }
-
-        println!("Generating CSR...");
-        let (csr_der, _key_pair) = builder.build()?;
-
-        // Enroll
-        println!("Submitting enrollment request...");
-        let response = client.simple_enroll(&csr_der).await?;
-
-        match response {
-            usg_est_client::EnrollmentResponse::Issued { certificate } => {
-                use der::Encode;
-                let cert_der = certificate.to_der()?;
-                let thumbprint = compute_thumbprint(&cert_der);
-                println!("Certificate issued successfully!");
-                println!("  Thumbprint: {}", thumbprint);
-
-                // Extract subject CN for display
-                if let Some(cn) = get_certificate_cn(&certificate) {
-                    println!("  Subject: {}", cn);
-                }
-            }
-            usg_est_client::EnrollmentResponse::Pending { retry_after } => {
-                println!("Enrollment pending - approval required");
-                println!("  Retry after: {} seconds", retry_after);
-                println!();
-                println!("Run 'est-enroll status' to check enrollment status.");
-            }
-        }
-    }
-
-    #[cfg(not(feature = "csr-gen"))]
-    {
-        return Err("CSR generation feature not enabled".into());
-    }
-
-    Ok(())
+/// Seconds until this certificate expires.
+fn seconds_left(certificate: &x509_cert::Certificate) -> Result<i64, Box<dyn std::error::Error>> {
+    let not_after = certificate.tbs_certificate().validity().not_after;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(i64::try_from(not_after.to_unix_duration().as_secs())?
+        .saturating_sub(i64::try_from(now.as_secs())?))
 }
 
 async fn cmd_renew(
     cli: &Cli,
+    paths: &FileArgs,
     force: bool,
     new_key: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use usg_est_client::auto_enroll::ConfigLoader;
 
+    require_key_files()?;
+
     if cli.dry_run {
         println!("DRY RUN: Would perform certificate renewal");
+        println!("  Private key: {}", paths.key_file.display());
+        println!("  Certificate: {}", paths.cert_file.display());
         println!("  Force: {}", force);
         println!("  New key: {}", new_key);
         return Ok(());
@@ -553,49 +737,56 @@ async fn cmd_renew(
 
     config.validate()?;
 
+    let (files, is_finished) = CertificateFiles::open(&paths.key_file, &paths.cert_file)?;
+    if is_finished {
+        println!("{INTERRUPTED}");
+    }
+    let current = files::load_certificate(&paths.cert_file)?;
+    let current_key = files::load_key(&paths.key_file)?;
+    if !files::is_pair(&current, &current_key) {
+        return Err(format!(
+            "The first certificate in {} is not for the key in {}",
+            paths.cert_file.display(),
+            paths.key_file.display()
+        )
+        .into());
+    }
+    let days = seconds_left(&current)?.div_euclid(86_400);
+    let threshold = config.renewal.threshold_days;
+    if !force && days > i64::from(threshold) {
+        println!("Not due: the certificate is valid for {days} more days.");
+        println!("It is renewed from {threshold} days before. Use --force to renew it now.");
+        return Ok(());
+    }
+    if !new_key && files::is_open_to_others(&paths.key_file) {
+        eprintln!(
+            "Warning: other users may have access to {}",
+            paths.key_file.display()
+        );
+    }
+
+    warn_cng_provider(&config);
+
     println!("Starting certificate renewal...");
     println!("  Server: {}", config.server.url);
 
-    // Build EST client configuration
-    let est_config = config.to_est_client_config()?;
-    let client = usg_est_client::EstClient::new(est_config).await?;
+    let client = usg_est_client::EstClient::new(config.to_est_client_config()?).await?;
 
-    // For re-enrollment, we need the existing certificate for TLS client auth
-    // This is a simplified version - full implementation would load from store
+    let key = if new_key {
+        files.new_key()?
+    } else {
+        current_key
+    };
+    let csr = renewal_request(&current, &key)?;
 
-    #[cfg(feature = "csr-gen")]
+    println!("Submitting re-enrollment request...");
+    let result = client.simple_reenroll_v2(&csr).await?;
+    if let EnrollmentResultV2::Issued { certificate, .. } = &result
+        && seconds_left(certificate)? < seconds_left(&current)?
     {
-        use usg_est_client::csr::CsrBuilder;
-
-        let builder = CsrBuilder::new().common_name(&config.certificate.common_name);
-
-        println!("Generating renewal CSR...");
-        let (csr_der, _key_pair) = builder.build()?;
-
-        println!("Submitting re-enrollment request...");
-        let response = client.simple_reenroll(&csr_der).await?;
-
-        match response {
-            usg_est_client::EnrollmentResponse::Issued { certificate } => {
-                use der::Encode;
-                let cert_der = certificate.to_der()?;
-                let thumbprint = compute_thumbprint(&cert_der);
-                println!("Certificate renewed successfully!");
-                println!("  Thumbprint: {}", thumbprint);
-            }
-            usg_est_client::EnrollmentResponse::Pending { retry_after } => {
-                println!("Renewal pending - approval required");
-                println!("  Retry after: {} seconds", retry_after);
-            }
-        }
+        eprintln!("Warning: the new certificate expires earlier than the current one");
     }
-
-    #[cfg(not(feature = "csr-gen"))]
-    {
-        return Err("CSR generation feature not enabled".into());
-    }
-
-    Ok(())
+    finish(result, &files, paths, new_key)
 }
 
 async fn cmd_status(
@@ -1186,28 +1377,16 @@ async fn cmd_test_csr(
     #[cfg(feature = "csr-gen")]
     {
         use base64::prelude::*;
-        use usg_est_client::csr::CsrBuilder;
 
         let common_name = config
             .as_ref()
             .map(|c| c.certificate.common_name.clone())
             .unwrap_or_else(|| "test.example.com".to_string());
 
-        let mut builder = CsrBuilder::new().common_name(&common_name);
-
-        if let Some(ref cfg) = config {
-            if let Some(ref org) = cfg.certificate.organization {
-                builder = builder.organization(org);
-            }
-            if let Some(ref ou) = cfg.certificate.organizational_unit {
-                builder = builder.organizational_unit(ou);
-            }
-            if let Some(ref san) = cfg.certificate.san {
-                for dns in &san.dns {
-                    builder = builder.san_dns(dns);
-                }
-            }
-        }
+        let builder = config.as_ref().map_or_else(
+            || CsrBuilder::new().common_name(&common_name),
+            certificate_request,
+        );
 
         println!("Generating test CSR...");
         println!("  Common Name: {}", common_name);

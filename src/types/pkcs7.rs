@@ -21,7 +21,8 @@
 use base64::prelude::*;
 use cms::content_info::ContentInfo;
 use cms::signed_data::SignedData;
-use der::{Decode, Encode};
+use der::asn1::AnyRef;
+use der::{Decode, Encode, Reader, SliceReader, Tagged};
 use x509_cert::Certificate;
 
 use crate::error::{EstError, Result};
@@ -87,6 +88,20 @@ impl<'a> IntoIterator for &'a CaCertificates {
 /// return raw binary DER (no `Content-Transfer-Encoding: base64`). Both are
 /// accepted.
 pub fn parse_certs_only(body: &[u8]) -> Result<Vec<Certificate>> {
+    parse_signed_data(&decode_signed_data(body)?)
+}
+
+/// [`parse_certs_only`] for a server that is not verified: a response with more than `max`
+/// certificates, CRLs or other elements in one list is an error. They are counted before they
+/// are decoded.
+pub(crate) fn parse_certs_only_at_most(body: &[u8], max: usize) -> Result<Vec<Certificate>> {
+    let signed_data = decode_signed_data(body)?;
+    check_list_sizes(&signed_data, max)?;
+    parse_signed_data(&signed_data)
+}
+
+/// Decode a response body to the DER encoding of its SignedData.
+fn decode_signed_data(body: &[u8]) -> Result<Vec<u8>> {
     // A CMS ContentInfo is a DER SEQUENCE (leading tag 0x30); its base64 form
     // always begins with 'M'. So a leading 0x30 means the body is already raw
     // DER and must not be base64-decoded.
@@ -100,11 +115,40 @@ pub fn parse_certs_only(body: &[u8]) -> Result<Vec<Certificate>> {
     let content_info = ContentInfo::from_der(&der_bytes)
         .map_err(|e| EstError::cms_parsing(format!("Failed to parse ContentInfo: {}", e)))?;
 
-    // Extract SignedData
-    let signed_data = extract_signed_data(&content_info)?;
+    extract_signed_data(&content_info)
+}
 
-    // Extract certificates
+/// Parse the DER encoding of a SignedData and extract its certificates.
+fn parse_signed_data(der: &[u8]) -> Result<Vec<Certificate>> {
+    let signed_data = SignedData::from_der(der)
+        .map_err(|e| EstError::cms_parsing(format!("Failed to parse SignedData: {}", e)))?;
     extract_certificates(&signed_data)
+}
+
+/// Check that no field of a SignedData has more than `max` elements. Reads tags and lengths
+/// only.
+fn check_list_sizes(der: &[u8], max: usize) -> Result<()> {
+    let mut fields = SliceReader::new(AnyRef::from_der(der)?.value())?;
+    // Ends with the data: each field takes at least its tag and length.
+    while !fields.is_finished() {
+        let field = AnyRef::decode(&mut fields)?;
+        if !field.tag().is_constructed() {
+            continue;
+        }
+        let mut elements = SliceReader::new(field.value())?;
+        for _ in 0..max {
+            if elements.is_finished() {
+                break;
+            }
+            AnyRef::decode(&mut elements)?;
+        }
+        if !elements.is_finished() {
+            return Err(EstError::cms_parsing(format!(
+                "More than {max} certificates or other elements in the response"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Parse a PKCS#7 response that may contain a single certificate.
@@ -138,8 +182,8 @@ fn decode_base64(data: &[u8]) -> Result<Vec<u8>> {
     BASE64_STANDARD.decode(&cleaned).map_err(EstError::Base64)
 }
 
-/// Extract SignedData from ContentInfo.
-fn extract_signed_data(content_info: &ContentInfo) -> Result<SignedData> {
+/// Extract the DER encoding of SignedData from ContentInfo.
+fn extract_signed_data(content_info: &ContentInfo) -> Result<Vec<u8>> {
     // OID for SignedData: 1.2.840.113549.1.7.2
     const SIGNED_DATA_OID: &str = "1.2.840.113549.1.7.2";
 
@@ -151,13 +195,10 @@ fn extract_signed_data(content_info: &ContentInfo) -> Result<SignedData> {
         )));
     }
 
-    let content = content_info
+    content_info
         .content
         .to_der()
-        .map_err(|e| EstError::cms_parsing(format!("Failed to encode content: {}", e)))?;
-
-    SignedData::from_der(&content)
-        .map_err(|e| EstError::cms_parsing(format!("Failed to parse SignedData: {}", e)))
+        .map_err(|e| EstError::cms_parsing(format!("Failed to encode content: {}", e)))
 }
 
 /// Extract certificates from SignedData.
@@ -168,6 +209,8 @@ fn extract_certificates(signed_data: &SignedData) -> Result<Vec<Certificate>> {
     };
 
     let mut certificates = Vec::new();
+    let mut skipped = 0usize;
+    let mut first_reason = None;
 
     for cert_choice in cert_set.0.iter() {
         // CertificateChoices can be Certificate, ExtendedCertificate, or AttributeCertificate
@@ -179,9 +222,19 @@ fn extract_certificates(signed_data: &SignedData) -> Result<Vec<Certificate>> {
         match Certificate::from_der(&cert_der) {
             Ok(cert) => certificates.push(cert),
             Err(e) => {
-                tracing::warn!("Skipping non-X.509 certificate: {}", e);
+                skipped = skipped.saturating_add(1);
+                first_reason.get_or_insert(e);
             }
         }
+    }
+
+    // One line, because the server decides on the number
+    if let Some(reason) = first_reason {
+        tracing::warn!(
+            "Skipped {} non-X.509 certificates, the first one because: {}",
+            skipped,
+            reason
+        );
     }
 
     Ok(certificates)
@@ -233,6 +286,82 @@ mod tests {
         let data = b"Hello World, this is a test of base64 encoding with line wrapping";
         let encoded = encode_base64_wrapped(data, 20);
         assert!(encoded.contains("\r\n"));
+    }
+
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let length = der::Length::try_from(content.len()).unwrap();
+        [&[tag][..], &length.to_der().unwrap(), content].concat()
+    }
+
+    /// A response with the CA fixture, this many certificates of another format, and this
+    /// many CRLs of another format.
+    fn response(others: usize, crls: usize) -> Vec<u8> {
+        const SIGNED_DATA: [u8; 11] = [6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 2];
+        const DATA: [u8; 13] = [0x30, 11, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 1];
+        // The identifier 1.2 (for CRLs in a SEQUENCE), and NULL
+        let certificate = tlv(0xa3, &[6, 1, 0x2a, 5, 0]);
+        let crl = tlv(0xa1, &[0x30, 3, 6, 1, 0x2a, 5, 0]);
+
+        let ca = include_bytes!("../../tests/fixtures/certs/ca.pem");
+        let mut certificates = crate::tls::parse_pem_certificates(ca).unwrap()[0].to_vec();
+        certificates.extend(certificate.repeat(others));
+        let signed_data = [
+            &[2, 1, 1, 0x31, 0][..],
+            &DATA,
+            &tlv(0xa0, &certificates),
+            &tlv(0xa1, &crl.repeat(crls)),
+            &[0x31, 0],
+        ];
+        let signed_data = tlv(0xa0, &tlv(0x30, &signed_data.concat()));
+        tlv(0x30, &[&SIGNED_DATA[..], &signed_data].concat())
+    }
+
+    #[test]
+    fn test_skipped_certificates_give_one_log_line() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(text);
+                Ok(text.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // With only one subscriber alive, `tracing` asks just the current thread whether a log
+        // statement is on. A test in another thread that gets there first would switch it off
+        // for this one too. A second subscriber makes it ask all of them.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+        for others in [0, 1, 1000] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .finish();
+            let body = response(others, 0);
+            let certs = tracing::subscriber::with_default(subscriber, || parse_certs_only(&body));
+            assert_eq!(certs.unwrap().len(), 1);
+
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(text.lines().count(), others.min(1), "{text}");
+            assert!(others == 0 || text.contains(&format!("Skipped {others} ")));
+        }
+    }
+
+    /// The limit is for the list of each field, whatever the elements are.
+    #[test]
+    fn test_number_of_elements_is_limited() {
+        for (others, crls, accepted) in
+            [(0, 0, true), (31, 32, true), (32, 0, false), (0, 33, false)]
+        {
+            let body = response(others, crls);
+            let limited = parse_certs_only_at_most(&body, 32);
+            assert_eq!(limited.is_ok(), accepted, "{others} {crls}: {limited:?}");
+            assert_eq!(parse_certs_only(&body).unwrap().len(), 1);
+        }
     }
 
     #[test]

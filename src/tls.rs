@@ -39,11 +39,19 @@
 
 use std::sync::Arc;
 
+use reqwest::redirect::{Action, Attempt, Policy};
 use rustls::ClientConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use url::Url;
 
 use crate::config::{ClientIdentity, EstClientConfig, TrustAnchors};
 use crate::error::{EstError, Result};
+
+/// Redirects of one request, as many as reqwest allows by default.
+pub(crate) const MAX_REDIRECTS: usize = 10;
+
+/// Enough for `https://`, the longest DNS name and a port.
+const MAX_SHOWN_ORIGIN: usize = 300;
 
 // ============================================================================
 // SECURITY CONTROL: TLS Version Enforcement
@@ -93,6 +101,13 @@ use crate::error::{EstError, Result};
 /// the TLS configuration to support channel binding operations (RFC 7030 Section 3.5).
 /// The actual channel binding value extraction must be done per-connection.
 ///
+/// # Server URL and Redirects
+///
+/// Unless the trust anchors are [`TrustAnchors::InsecureAcceptAny`], the server URL has to be
+/// `https`, and the client follows redirects within the same origin (scheme, host and port)
+/// only, at most 10 per request. A redirect to another origin is an error, and nothing is
+/// sent to its target.
+///
 /// # Arguments
 ///
 /// * `config` - EST client configuration including TLS settings
@@ -107,7 +122,20 @@ use crate::error::{EstError, Result};
 /// - CA certificate parsing fails
 /// - Client certificate/key parsing fails
 /// - HTTP client builder fails
+///
+/// Returns `EstError::Config` if the server URL is not `https`, except with
+/// [`TrustAnchors::InsecureAcceptAny`], and for [`TrustAnchors::Bootstrap`]: only
+/// [`EstClient::new`](crate::EstClient::new) can verify the fingerprints first.
 pub fn build_http_client(config: &EstClientConfig) -> Result<reqwest::Client> {
+    build_client(config, &config.trust_anchors)
+}
+
+/// Build the client of [`build_http_client`], but with these trust anchors instead of those
+/// in `config`. After a bootstrap they are the accepted certificates.
+pub(crate) fn build_client(
+    config: &EstClientConfig,
+    trust_anchors: &TrustAnchors,
+) -> Result<reqwest::Client> {
     // Fail closed: when built for FIPS, ensure the FIPS-validated rustls provider
     // is installed as the process default *before* reqwest builds its TLS config,
     // so the HTTPS transport cannot silently fall back to non-validated crypto.
@@ -122,31 +150,48 @@ pub fn build_http_client(config: &EstClientConfig) -> Result<reqwest::Client> {
         ));
     }
 
+    let redirects = match trust_anchors {
+        TrustAnchors::WebPki | TrustAnchors::Explicit(_) => {
+            require_https(&config.server_url)?;
+            same_origin_redirects()
+        }
+        TrustAnchors::Bootstrap(_) => return Err(bootstrap_not_established()),
+        TrustAnchors::InsecureAcceptAny => Policy::default(),
+    };
+
     // Token-backed client identity (e.g. a TPM/HSM key): the private key cannot
     // be handed to reqwest as a PEM `Identity`, so build a complete rustls
     // `ClientConfig` (trust anchors + client-cert resolver, TLS 1.3) and hand it
     // to reqwest preconfigured. This path owns all TLS configuration.
-    if let Some(resolver) = &config.client_cert_resolver {
-        let tls = build_rustls_client_config(config, Some(resolver.clone()))?;
+    let builder = if let Some(resolver) = &config.client_cert_resolver {
+        let tls = build_rustls_client_config(trust_anchors, Some(resolver.clone()))?;
         // reqwest wraps the argument in `Some(..)` internally and downcasts to
         // `Option<rustls::ClientConfig>`, so pass the owned config directly.
-        let builder = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .tls_backend_preconfigured(tls);
-        return apply_default_headers(builder, config)
-            .build()
-            .map_err(|e| EstError::tls(format!("Failed to build HTTP client: {}", e)));
-    }
+        reqwest::Client::builder().tls_backend_preconfigured(tls)
+    } else {
+        pem_client_builder(config, trust_anchors)?
+    };
 
+    // reqwest handles HTTP Basic auth per request, so the request methods add it.
+    apply_default_headers(builder, config)
+        .timeout(config.timeout)
+        .redirect(redirects)
+        .build()
+        .map_err(|e| EstError::tls(format!("Failed to build HTTP client: {}", e)))
+}
+
+/// Start a client whose TLS comes from reqwest, with the PEM identity if there is one.
+fn pem_client_builder(
+    config: &EstClientConfig,
+    trust_anchors: &TrustAnchors,
+) -> Result<reqwest::ClientBuilder> {
     // TLS 1.3 minimum
-    let mut builder = hardened_client_builder()?.timeout(config.timeout);
+    let mut builder = hardened_client_builder()?;
 
     // Configure TLS based on trust anchors
-    match &config.trust_anchors {
-        TrustAnchors::WebPki => {
-            // Use built-in roots provided by the rustls backend
-            builder = builder.tls_backend_rustls();
-        }
+    match trust_anchors {
+        // Use built-in roots provided by the rustls backend
+        TrustAnchors::WebPki => {}
         TrustAnchors::Explicit(ca_certs) => {
             let mut certs = Vec::with_capacity(ca_certs.len());
             for ca_pem in ca_certs {
@@ -154,26 +199,11 @@ pub fn build_http_client(config: &EstClientConfig) -> Result<reqwest::Client> {
                     .map_err(|e| EstError::tls(format!("Failed to parse CA certificate: {}", e)))?;
                 certs.push(cert);
             }
-            builder = builder.tls_backend_rustls().tls_certs_only(certs);
+            builder = builder.tls_certs_only(certs);
         }
-        TrustAnchors::Bootstrap(bootstrap_config) => {
-            // Check if the bootstrap window has expired
-            if std::time::Instant::now() > bootstrap_config.expires_at {
-                return Err(EstError::tls(
-                    "Bootstrap mode has expired. Reconfigure with explicit trust anchors."
-                        .to_string(),
-                ));
-            }
-            // Bootstrap mode still needs some trust for the initial connection
-            // The actual verification happens after fetching certificates
-            builder = builder
-                .tls_backend_rustls()
-                .tls_certs_only(Vec::new())
-                .danger_accept_invalid_certs(true);
-        }
+        TrustAnchors::Bootstrap(_) => return Err(bootstrap_not_established()),
         TrustAnchors::InsecureAcceptAny => {
             builder = builder
-                .tls_backend_rustls()
                 .tls_certs_only(Vec::new())
                 .danger_accept_invalid_certs(true);
         }
@@ -187,29 +217,63 @@ pub fn build_http_client(config: &EstClientConfig) -> Result<reqwest::Client> {
         let identity = build_reqwest_identity(identity)?;
         builder = builder.identity(identity);
     }
+    Ok(builder)
+}
 
-    // Add HTTP Basic auth if configured
-    if let Some(ref http_auth) = config.http_auth {
-        // Note: reqwest handles basic auth per-request, not at client level
-        // We'll add the header in the request methods instead
-        let _ = http_auth; // Acknowledge the field, auth is handled per-request
+/// The error for bootstrap mode where nothing can verify the fingerprints.
+fn bootstrap_not_established() -> EstError {
+    EstError::config(
+        "Bootstrap mode has no trust anchors before the fingerprint check. Use EstClient::new, \
+         which runs it, or configure explicit trust anchors.",
+    )
+}
+
+/// Refuse a server URL without TLS. The error does not show the URL: it can hold a password.
+///
+/// # Security Controls
+///
+/// **NIST SP 800-53 Rev 5:**
+/// - SC-8: Transmission Confidentiality and Integrity
+pub(crate) fn require_https(url: &Url) -> Result<()> {
+    // RFC 7030 §3.3: HTTPS MUST be used.
+    if url.scheme() != "https" {
+        return Err(EstError::config("The EST server URL must use https"));
     }
+    Ok(())
+}
 
-    // Add additional headers
-    let mut headers = reqwest::header::HeaderMap::new();
-    for (name, value) in &config.additional_headers {
-        if let (Ok(name), Ok(value)) = (
-            reqwest::header::HeaderName::try_from(name.as_str()),
-            reqwest::header::HeaderValue::try_from(value.as_str()),
-        ) {
-            headers.insert(name, value);
-        }
+/// Follow redirects within the same origin only.
+///
+/// RFC 7030 §3.2.1 asks for the input of the user before a request other than GET or HEAD goes
+/// to another origin. This client also refuses such a redirect for a GET, which the RFC
+/// leaves open. The error and the log name the target, so that the user can configure it.
+pub(crate) fn same_origin_redirects() -> Policy {
+    Policy::custom(check_same_origin)
+}
+
+fn check_same_origin(attempt: Attempt<'_>) -> Action {
+    // `previous` starts with the first URL, which was no redirect.
+    if attempt.previous().len() > MAX_REDIRECTS {
+        return attempt.error(format!("more than {MAX_REDIRECTS} redirects"));
     }
-    builder = builder.default_headers(headers);
+    let same_origin = attempt
+        .previous()
+        .last()
+        .is_some_and(|url| url.origin() == attempt.url().origin());
+    if !same_origin {
+        let target = shown_origin(attempt.url());
+        tracing::warn!("Refused a redirect to another origin: {}", target);
+        return attempt.error(format!("redirect to another origin: {target}"));
+    }
+    attempt.follow()
+}
 
-    builder
-        .build()
-        .map_err(|e| EstError::tls(format!("Failed to build HTTP client: {}", e)))
+/// Scheme, host and port of a URL that a server sent, for the log. Only visible ASCII
+/// characters, and at most [`MAX_SHOWN_ORIGIN`].
+fn shown_origin(url: &Url) -> String {
+    let origin = url.origin().ascii_serialization();
+    let visible = origin.chars().filter(char::is_ascii_graphic);
+    visible.take(MAX_SHOWN_ORIGIN).collect()
 }
 
 /// Start a reqwest client that offers TLS 1.3 only. Every client of this crate starts here,
@@ -314,13 +378,13 @@ fn tls13_config_builder() -> Result<rustls::ConfigBuilder<ClientConfig, rustls::
 }
 
 /// Build an owned rustls `ClientConfig` (TLS 1.3 only) for the preconfigured-TLS
-/// transport path: trust anchors from `config`, plus either a token-backed
+/// transport path: the given trust anchors, plus either a token-backed
 /// client-certificate `resolver` or no client authentication.
 ///
 /// Used when the client's private key cannot be exported to PEM (PKCS#11/TPM),
 /// so reqwest's PEM `Identity` path is unavailable.
 fn build_rustls_client_config(
-    config: &EstClientConfig,
+    trust_anchors: &TrustAnchors,
     resolver: Option<Arc<dyn rustls::client::ResolvesClientCert>>,
 ) -> Result<ClientConfig> {
     // Fail closed: require the FIPS provider before building (`crypto_provider`
@@ -330,20 +394,16 @@ fn build_rustls_client_config(
 
     // This preconfigured-rustls path performs full server-certificate
     // verification; unlike the reqwest path it has no `danger_accept_invalid_certs`
-    // escape hatch for Bootstrap/Insecure trust. A token-backed client identity is
-    // only used for renewal, which always pins explicit trust, so reject those
-    // combinations fail-closed rather than silently build an empty-root config
-    // that rejects every server.
-    if matches!(
-        config.trust_anchors,
-        TrustAnchors::Bootstrap(_) | TrustAnchors::InsecureAcceptAny
-    ) {
+    // escape hatch for Insecure trust, so reject that combination fail-closed
+    // rather than silently build an empty-root config that rejects every server.
+    // `build_root_store` refuses Bootstrap.
+    if matches!(trust_anchors, TrustAnchors::InsecureAcceptAny) {
         return Err(EstError::tls(
             "token-backed client identity requires explicit or WebPKI trust anchors".to_string(),
         ));
     }
 
-    let root_store = build_root_store(&config.trust_anchors)?;
+    let root_store = build_root_store(trust_anchors)?;
 
     // SC-8 / NIST SP 800-52r2: TLS 1.3 only (parity with the reqwest path's
     // `min_tls_version(TLS_1_3)`).
@@ -373,7 +433,9 @@ fn build_rustls_client_config(
 /// # Errors
 ///
 /// Returns an error if a trust anchor or the client identity cannot be used, or
-/// if the crypto provider does not support TLS 1.3.
+/// if the crypto provider does not support TLS 1.3. [`TrustAnchors::Bootstrap`] is
+/// always an error: only [`EstClient::new`](crate::EstClient::new) can verify the
+/// fingerprints first.
 pub fn build_rustls_config(config: &EstClientConfig) -> Result<Arc<ClientConfig>> {
     // Fail closed: install + require the FIPS provider before building the config
     // (`crypto_provider` takes the process default).
@@ -415,7 +477,8 @@ fn build_root_store(trust_anchors: &TrustAnchors) -> Result<rustls::RootCertStor
                 }
             }
         }
-        TrustAnchors::Bootstrap(_) | TrustAnchors::InsecureAcceptAny => {
+        TrustAnchors::Bootstrap(_) => return Err(bootstrap_not_established()),
+        TrustAnchors::InsecureAcceptAny => {
             // Empty root store - verification is handled differently
         }
     }
@@ -739,7 +802,7 @@ Ur9b5dTSP0o0tErOk85mFlPR7Lwtmg==
         assert!(build_http_client(&config).is_ok());
     }
 
-    /// A token-backed resolver must refuse Bootstrap/Insecure trust (the
+    /// A token-backed resolver must refuse Insecure trust (the
     /// preconfigured-rustls path has no danger-accept escape hatch) rather than
     /// build a config that rejects every server.
     #[test]
@@ -748,6 +811,76 @@ Ur9b5dTSP0o0tErOk85mFlPR7Lwtmg==
         config.trust_anchors = TrustAnchors::InsecureAcceptAny;
         let err = build_http_client(&config).unwrap_err();
         assert!(err.to_string().contains("explicit or WebPKI"), "got: {err}");
+    }
+
+    /// Only `EstClient::new` can run the fingerprint check, so nothing else gives a client
+    /// or a TLS configuration for bootstrap mode.
+    #[test]
+    fn bootstrap_without_check_is_refused() {
+        let mut config = EstClientConfig::builder()
+            .server_url("https://est.example.com")
+            .unwrap()
+            .trust_bootstrap(|_| true)
+            .build()
+            .unwrap();
+        for resolver in [false, true] {
+            if resolver {
+                config.client_cert_resolver = Some(Arc::new(StubResolver));
+            }
+            for err in [
+                build_http_client(&config).unwrap_err(),
+                build_rustls_config(&config).unwrap_err(),
+            ] {
+                assert!(err.to_string().contains("EstClient::new"), "got: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn shown_origin_is_short_and_has_no_secret() {
+        for (url, expected) in [
+            (
+                "https://user:hunter2@est.example.com:8443/a?b#c",
+                "https://est.example.com:8443",
+            ),
+            ("http://EST.example.com:80/a%0Ab", "http://est.example.com"),
+            ("https://[::1]:8443/", "https://[::1]:8443"),
+            (
+                "https://b\u{fc}cher.example.com/",
+                "https://xn--bcher-kva.example.com",
+            ),
+            ("data:hunter2", "null"),
+        ] {
+            assert_eq!(shown_origin(&Url::parse(url).unwrap()), expected);
+        }
+        let long = format!("https://{}.example.com/", "a.".repeat(5000) + "a");
+        let url = Url::parse(&long).unwrap();
+        assert_eq!(shown_origin(&url).len(), MAX_SHOWN_ORIGIN);
+    }
+
+    /// The URL is checked however it was set, and only the insecure mode for tests skips it.
+    #[test]
+    fn http_server_url_is_refused() {
+        let ca = include_bytes!("../tests/fixtures/certs/ca.pem").to_vec();
+        let mut config = config_with(None, None);
+        config.server_url = Url::parse("http://user:hunter2@est.example.com").unwrap();
+        for resolver in [false, true] {
+            if resolver {
+                config.client_cert_resolver = Some(Arc::new(StubResolver));
+            }
+            for anchors in [
+                TrustAnchors::WebPki,
+                TrustAnchors::Explicit(vec![ca.clone()]),
+            ] {
+                config.trust_anchors = anchors;
+                let err = build_http_client(&config).unwrap_err();
+                assert!(matches!(&err, EstError::Config(_)), "got: {err:?}");
+                assert!(!err.to_string().contains("hunter2"), "got: {err}");
+            }
+        }
+        config.client_cert_resolver = None;
+        config.trust_anchors = TrustAnchors::InsecureAcceptAny;
+        assert!(build_http_client(&config).is_ok());
     }
 
     /// The ClientHello of `build_rustls_config` offers TLS 1.3 and nothing older,

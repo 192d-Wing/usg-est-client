@@ -409,7 +409,7 @@ All security-critical modules now have comprehensive NIST 800-53 Rev 5 control d
 - **Timing Attack Resistance:** Constant-time implementations
 
 ### DoD 8570.01-M
-- **PKI Integration:** ✅ DoD Root CA 2-6 support
+- **PKI Integration:** ✅ DoD Root CA 3 to 6 support
 - **Smart Card Auth:** ✅ CAC/PIV integration
 - **Certificate Management:** ✅ Automated EST enrollment
 

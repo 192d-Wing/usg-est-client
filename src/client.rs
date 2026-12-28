@@ -24,10 +24,11 @@ use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use std::time::{Duration, SystemTime};
 
-use crate::config::EstClientConfig;
+use crate::bootstrap::trust::establish_trust;
+use crate::config::{EstClientConfig, TrustAnchors};
 use crate::error::{EstError, Result};
 use crate::operations::enroll::{encode_csr, extract_public_key, verify_csr_signature};
-use crate::tls::build_http_client;
+use crate::tls::build_client;
 use crate::types::{
     CaCertificates, CmcRequest, CmcResponse, CsrAttributes, EnrollmentResponse, EnrollmentResultV2,
     ServerKeygenResponse, content_types, operations, parse_certs_only,
@@ -73,11 +74,51 @@ pub struct EstClient {
 impl EstClient {
     /// Create a new EST client with the given configuration.
     ///
+    /// Except in bootstrap mode, this uses no network.
+    ///
+    /// # Bootstrap Mode
+    ///
+    /// With [`TrustAnchors::Bootstrap`], this function fetches the CA certificates from the
+    /// server, which is not verified yet, and calls the fingerprint callback for each
+    /// currently valid CA certificate in the response. The accepted certificates become the
+    /// only trust anchors of the client. This first request carries no credentials, no client
+    /// certificate and none of the additional headers.
+    ///
+    /// The client verifies the server on every later connection, so it can be used after the
+    /// bootstrap window has ended. The trust anchors live in memory only: a new client
+    /// bootstraps again.
+    ///
+    /// If only a root CA is accepted, the server has to send its intermediate certificates in
+    /// the TLS handshake. Otherwise accept the fingerprint of the issuing CA.
+    ///
+    /// The callback runs on a blocking thread of the tokio runtime. If it has not returned when
+    /// the window ends, `new` returns an error, but the callback keeps its thread until it
+    /// returns, and dropping the runtime waits for it. A callback that can block needs a time
+    /// limit of its own.
+    ///
     /// # Errors
     ///
-    /// Returns an error if TLS configuration fails.
+    /// Returns an error if TLS configuration fails, or if the server URL is not `https`, except
+    /// with [`TrustAnchors::InsecureAcceptAny`].
+    ///
+    /// In bootstrap mode, also if:
+    /// - the window has ended, or ends before the callback has answered
+    /// - the server URL has a user name, a password or a query
+    /// - `HTTPS_PROXY` or `ALL_PROXY` is an `https` proxy with a user name or password
+    /// - the request fails, or is redirected to another origin
+    /// - the response has more than 32 certificates, those in other formats included, more than
+    ///   32 CRLs, or no currently valid CA certificate
+    /// - the callback accepts no certificate, or panics
     pub async fn new(config: EstClientConfig) -> Result<Self> {
-        let http = build_http_client(&config)?;
+        let http = match &config.trust_anchors {
+            // RFC 7030 §4.1.1: nothing else is sent before the CA certificates are accepted,
+            // and then only over a new, verified TLS session.
+            TrustAnchors::Bootstrap(bootstrap) => {
+                let accepted = establish_trust(&config, bootstrap).await?;
+                build_client(&config, &accepted)?
+            }
+            trust_anchors => build_client(&config, trust_anchors)?,
+        };
 
         Ok(Self { config, http })
     }

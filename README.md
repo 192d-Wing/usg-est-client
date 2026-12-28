@@ -63,7 +63,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-usg-est-client = "2.1"
+usg-est-client = "3.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -138,6 +138,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+If you already have the fingerprint, `trust_bootstrap` of `EstClientConfig` does this inside `EstClient::new`, see
+[Bootstrap Mode](docs/docs/configuration.md#bootstrap-mode).
+
 ### Automatic Certificate Renewal
 
 ```rust
@@ -202,7 +205,7 @@ Control which features are compiled into your application:
 
 ```toml
 [dependencies]
-usg-est-client = { version = "2.1", default-features = false, features = ["csr-gen", "renewal"] }
+usg-est-client = { version = "3.0", default-features = false, features = ["csr-gen", "renewal"] }
 ```
 
 ### Available Features
@@ -216,6 +219,7 @@ usg-est-client = { version = "2.1", default-features = false, features = ["csr-g
 | `metrics` | ❌ | Operation metrics collection |
 | `revocation` | ❌ | CRL revocation checking (OCSP is not supported) |
 | `enveloped` | ❌ | CMS EnvelopedData decryption |
+| `dod-pki` | ❌ | Validation of certificate chains to the embedded DoD Root CAs 3 to 6 or to your own roots, and DoD certificate policies. Enables `validation`; your application has to call the validator, see the [security guide](docs/docs/security.md#example-4-dod-pki-validation-with-revocation) |
 | `fips` | ❌ | TLS and most PKI operations in the AWS-LC FIPS module, Linux only; see [what runs in the module](docs/fips-compliance.md#what-runs-in-the-module) |
 | `windows` | ❌ | Windows platform integration (CNG key provider, certificate store, DPAPI, TPM) |
 | `cli` | ❌ | Build the `est-enroll` command-line binary |
@@ -238,6 +242,7 @@ Full API documentation is available at [docs.rs/usg-est-client](https://docs.rs/
 - [`hsm`](https://docs.rs/usg-est-client/latest/usg_est_client/hsm/) - HSM integration (with `hsm` feature)
 - [`renewal`](https://docs.rs/usg-est-client/latest/usg_est_client/renewal/) - Automatic renewal (with `renewal` feature)
 - [`validation`](https://docs.rs/usg-est-client/latest/usg_est_client/validation/) - Certificate validation (with `validation` feature)
+- [`dod`](https://docs.rs/usg-est-client/latest/usg_est_client/dod/) - DoD certificate chains and policies (with `dod-pki` feature)
 - [`metrics`](https://docs.rs/usg-est-client/latest/usg_est_client/metrics/) - Metrics collection (with `metrics` feature)
 
 ## RFC 7030 Compliance
@@ -292,6 +297,7 @@ See the [`examples/`](examples/) directory for complete working examples:
 - `auto_renewal.rs` - Automatic certificate renewal (requires `renewal` feature)
 - `check_revocation.rs` - Certificate revocation checking with CRLs (requires `revocation` feature)
 - `hsm_enroll.rs` - Hardware Security Module integration (requires `hsm` and `csr-gen` features)
+- `dod_enroll.rs` - Enrollment and validation of the issued certificate against the DoD Root CAs (requires `dod-pki` and `csr-gen` features)
 
 Run an example:
 
@@ -304,6 +310,7 @@ cargo run --example simple_enroll --features csr-gen
 ### TLS Configuration
 
 - **TLS 1.3 only**: `EstClient`, `BootstrapClient` and `build_rustls_config()` refuse a server that supports nothing newer than TLS 1.2, and so do CRL downloads over `https`
+- **HTTPS only**: `EstClient` and `BootstrapClient` refuse `http` server URLs. `EstClient` follows redirects within the same origin only. With `trust_any_insecure()`, which is for tests only, `EstClient` does neither
 - **Certificate validation**: Uses Mozilla's root certificates via `webpki-roots`
 - **Client authentication**: Supports mutual TLS with client certificates
 
@@ -318,7 +325,7 @@ cargo run --example simple_enroll --features csr-gen
 
 ### Bootstrap Mode
 
-⚠️ **Warning**: Bootstrap mode (`BootstrapClient`) performs **no TLS verification**. It should only be used for initial CA discovery with out-of-band fingerprint verification. It limits the time and size of a response, see [Limits of `BootstrapClient`](docs/docs/security.md#limits-of-bootstrapclient).
+⚠️ **Warning**: `BootstrapClient` performs **no TLS verification**. It should only be used for initial CA discovery with out-of-band fingerprint verification. It limits the time and size of a response, see [Limits of `BootstrapClient`](docs/docs/security.md#limits-of-bootstrapclient).
 
 ### Best Practices
 
@@ -418,7 +425,7 @@ Built with the excellent Rust cryptography ecosystem:
 
 This project is in active use. See [CHANGELOG.md](CHANGELOG.md) for version history.
 
-**Current Version**: 2.2.0
+**Current Version**: 3.0.0
 
 **Stability**: Core EST operations are stable and production-ready. Advanced features (HSM, renewal, metrics, revocation) are feature-gated and maturing.
 

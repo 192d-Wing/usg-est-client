@@ -69,7 +69,7 @@ use x509_cert::Certificate;
 // Security Rationale:
 // - CM-2/CM-6: Establishes secure baseline configuration for EST operations
 // - SI-10: Validates all inputs (URLs, certificates, credentials)
-// - SC-8: Enforces HTTPS by default, warns on HTTP usage
+// - SC-8: HTTPS required, except with InsecureAcceptAny (tests only)
 // - IA-5: Supports both TLS client certs and HTTP Basic auth
 // - Certificate validation ensures trust anchor verification (RFC 5280)
 // - Channel binding prevents credential forwarding attacks (RFC 7030 Sec 3.5)
@@ -109,7 +109,8 @@ use x509_cert::Certificate;
 /// # Configuration Validation (SI-10)
 ///
 /// All configuration parameters are validated:
-/// - **URL**: HTTPS enforced (warns on HTTP), valid scheme/host/port
+/// - **URL**: valid scheme/host/port; `EstClient::new` requires HTTPS, except with
+///   [`TrustAnchors::InsecureAcceptAny`]
 /// - **CA Label**: RFC 3986 path segment validation
 /// - **Credentials**: Non-empty username/password
 /// - **Timeout**: Reasonable range (1-300 seconds recommended)
@@ -139,7 +140,8 @@ pub struct EstClientConfig {
     /// Format: `https://hostname:port` (default port 443)
     /// Example: `https://est.example.com:8443`
     ///
-    /// **Security**: HTTPS enforced for production. HTTP generates warning.
+    /// **Security**: `EstClient::new` returns an error for any other scheme than `https`,
+    /// except with [`TrustAnchors::InsecureAcceptAny`].
     pub server_url: Url,
 
     /// Optional CA label for multi-CA deployments (CM-6: multi-CA support).
@@ -339,8 +341,8 @@ impl EstClientConfigBuilder {
 
     /// Set the EST server URL.
     ///
-    /// Only HTTPS and HTTP URLs are allowed. HTTP generates a warning as it
-    /// should only be used for testing.
+    /// Only HTTPS and HTTP URLs are allowed. HTTP generates a warning: `EstClient::new`
+    /// accepts it only with [`trust_any_insecure`](Self::trust_any_insecure), for tests.
     pub fn server_url(mut self, url: impl AsRef<str>) -> Result<Self, url::ParseError> {
         let parsed = Url::parse(url.as_ref())?;
 
@@ -377,6 +379,8 @@ impl EstClientConfigBuilder {
     }
 
     /// Set the EST server URL from a pre-parsed URL.
+    ///
+    /// `EstClient::new` checks its scheme, as for [`server_url`](Self::server_url).
     pub fn server_url_parsed(mut self, url: Url) -> Self {
         self.server_url = Some(url);
         self
@@ -445,8 +449,34 @@ impl EstClientConfigBuilder {
 
     /// Use bootstrap mode (TOFU) for initial CA discovery.
     ///
+    /// [`EstClient::new`](crate::EstClient::new) fetches the CA certificates and calls
+    /// `verify_fingerprint` with the SHA-256 fingerprint of each currently valid one. It then
+    /// trusts exactly the accepted certificates, and needs at least one. Compare the
+    /// fingerprint with one from another source: a callback that always returns `true`
+    /// trusts whoever answers. [`BootstrapConfig::verify_fingerprint`] says what a
+    /// fingerprint covers.
+    ///
     /// The bootstrap window defaults to 24 hours. Use
     /// [`trust_bootstrap_with_ttl`](Self::trust_bootstrap_with_ttl) for a custom duration.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use usg_est_client::bootstrap::BootstrapClient;
+    /// use usg_est_client::{EstClient, EstClientConfig};
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// // From the operator of the CA, not from the EST server
+    /// let expected = BootstrapClient::parse_fingerprint(&std::env::var("EST_CA_FINGERPRINT")?)?;
+    ///
+    /// let config = EstClientConfig::builder()
+    ///     .server_url("https://est.example.com")?
+    ///     .trust_bootstrap(move |fingerprint| *fingerprint == expected)
+    ///     .build()?;
+    /// let client = EstClient::new(config).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn trust_bootstrap<F>(mut self, verify_fingerprint: F) -> Self
     where
         F: Fn(&[u8; 32]) -> bool + Send + Sync + 'static,
@@ -460,8 +490,10 @@ impl EstClientConfigBuilder {
 
     /// Use bootstrap mode (TOFU) with a custom time-to-live.
     ///
-    /// After `ttl` elapses, bootstrap mode will be rejected and the client
-    /// must be reconfigured with explicit trust anchors.
+    /// [`EstClient::new`](crate::EstClient::new) has to finish the bootstrap, the answers of
+    /// `verify_fingerprint` included, before `ttl` elapses. After that it returns an error. A
+    /// client that was created in time keeps working. See
+    /// [`trust_bootstrap`](Self::trust_bootstrap) for the callback.
     pub fn trust_bootstrap_with_ttl<F>(mut self, verify_fingerprint: F, ttl: Duration) -> Self
     where
         F: Fn(&[u8; 32]) -> bool + Send + Sync + 'static,
@@ -474,6 +506,9 @@ impl EstClientConfigBuilder {
     }
 
     /// Accept any server certificate (insecure, for testing only).
+    ///
+    /// The client then also accepts an `http` server URL and follows redirects to other
+    /// servers. See [`TrustAnchors::InsecureAcceptAny`].
     pub fn trust_any_insecure(mut self) -> Self {
         self.trust_anchors = Some(TrustAnchors::InsecureAcceptAny);
         self
@@ -952,6 +987,9 @@ pub enum TrustAnchors {
     /// **Security**: Medium - Requires out-of-band fingerprint verification
     /// **Use case**: Initial enrollment when CA certificate unknown
     ///
+    /// [`EstClient::new`](crate::EstClient::new) fetches the CA certificates without
+    /// credentials, asks the callback, and trusts only the certificates it accepts.
+    ///
     /// **Security Warning**: Vulnerable to MITM if fingerprint not verified
     /// out-of-band (secure email, phone, physical meeting).
     ///
@@ -960,7 +998,8 @@ pub enum TrustAnchors {
 
     /// Accept any server certificate - **INSECURE, TESTING ONLY**.
     ///
-    /// **Security**: NONE - Completely disables certificate validation
+    /// **Security**: NONE - Completely disables certificate validation. Also accepts an `http`
+    /// server URL, and follows redirects to any server.
     ///
     /// **WARNING**: **NEVER** use in production. Violates:
     /// - NIST SP 800-53 Rev 5: IA-5, SC-8, SC-13
@@ -986,19 +1025,39 @@ impl std::fmt::Debug for TrustAnchors {
 pub type FingerprintVerifier = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
 
 /// Configuration for bootstrap/TOFU mode.
+///
+/// [`EstClient::new`](crate::EstClient::new) runs the bootstrap (RFC 7030 Section 4.1.1).
 #[derive(Clone)]
 pub struct BootstrapConfig {
     /// Callback function to verify the CA certificate fingerprint.
     ///
     /// The fingerprint is a SHA-256 hash of the DER-encoded certificate.
-    /// Return `true` to accept the certificate, `false` to reject.
+    /// Return `true` to accept the certificate, `false` to reject. Accepted certificates
+    /// become the trust anchors of the client; one is enough.
+    ///
+    /// The hash covers the certificate as this library encodes it. A certificate that is not
+    /// strict DER does not match the fingerprint that other tools show for it.
+    ///
+    /// On later connections, only the name, the key and the name constraints of an accepted
+    /// certificate are used. Its path length, extended key usage and unknown critical
+    /// extensions limit nothing.
+    ///
+    /// The fingerprint belongs to one certificate. When the CA gets a new key, its new
+    /// certificate has another fingerprint, which has to be accepted as well.
+    ///
+    /// The callback runs on a blocking thread and may ask a person. An answer after
+    /// [`expires_at`](Self::expires_at) does not count, and no further fingerprint is asked
+    /// about. Dropping the tokio runtime waits for a callback that has not returned, so one
+    /// that can block needs a time limit of its own.
     pub verify_fingerprint: FingerprintVerifier,
 
     /// Expiration time for the bootstrap window.
     ///
-    /// After this time, bootstrap mode will be rejected and the client
-    /// must use explicit trust anchors. This prevents indefinite TOFU
-    /// windows that could be exploited by delayed MITM attacks.
+    /// After this time, no client can be created with this configuration, and
+    /// explicit trust anchors are needed. This prevents indefinite TOFU
+    /// windows that could be exploited by delayed MITM attacks. A client
+    /// that was created before keeps working: it verifies each connection
+    /// against the accepted certificates.
     ///
     /// Default: 24 hours from creation.
     pub expires_at: std::time::Instant,

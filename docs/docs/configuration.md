@@ -28,9 +28,17 @@ let config = EstClientConfig::builder()
 
 **Notes:**
 
-- Must be a valid HTTPS URL
+- Must be a valid HTTPS URL. `EstClient::new` returns an error for an `http` URL, except with
+  `trust_any_insecure()`, which is for tests only
 - Port can be specified: `https://est.example.com:8443`
 - Path components are ignored (EST uses well-known URIs)
+
+**Redirects:** The client follows at most 10 redirects for each request, and only within the same
+origin (scheme, host and port). A redirect to another origin is an error, and nothing is sent to its
+target. The log names the origin of the target, so that you can configure it as the server URL if it
+is the right one. A redirected enrollment request keeps its CSR with status 307 or 308 only: with 301,
+302 or 303 it becomes a GET request without the CSR. With `trust_any_insecure()`, the client follows
+redirects to any server.
 
 ### CA Label (Optional)
 
@@ -203,43 +211,90 @@ let config = EstClientConfig::builder()
     .build()?;
 ```
 
-**WARNING:** This disables all TLS certificate validation. Never use in production!
+**WARNING:** This disables all TLS certificate validation. The client then also accepts `http` server
+URLs and follows redirects to other servers. Never use in production!
 
 ### Bootstrap Mode
 
-For initial enrollment without pre-established trust, fetch the CA certificates with
-`BootstrapClient` and compare the fingerprints. The server needs TLS 1.3, has 30 seconds for a
-response of at most 1 MiB, and its URL must not contain a user name or password (see
-[Limits of `BootstrapClient`](security.md#limits-of-bootstrapclient)):
+For the first enrollment of a device that has no CA certificate yet. You need the SHA-256 fingerprint
+of a CA certificate from another source than the EST server, for example from the operator of the CA:
 
 ```rust
 use usg_est_client::bootstrap::BootstrapClient;
 
-// Phase 1: Bootstrap - fetch CA certs without verification
-let bootstrap = BootstrapClient::new("https://est.example.com")?;
-let (ca_certs, fingerprints) = bootstrap.fetch_ca_certs().await?;
-
-// Display fingerprints for out-of-band verification
-for (i, fp) in fingerprints.iter().enumerate() {
-    println!("CA {} fingerprint: {}",
-        i + 1,
-        BootstrapClient::format_fingerprint(fp)
-    );
-}
-
-// Verify fingerprints through alternate channel (phone, email, etc.)
-// ...
-
-// Phase 2: Convert to regular client with explicit trust
-let ca_pems = ca_certs.to_pem_vec()?;
+// 32 bytes as hex, with colons: "AB:CD:EF:..."
+let expected = BootstrapClient::parse_fingerprint(&std::env::var("EST_CA_FINGERPRINT")?)?;
 
 let config = EstClientConfig::builder()
     .server_url("https://est.example.com")?
-    .trust_explicit(ca_pems)
+    .trust_bootstrap(move |fingerprint| *fingerprint == expected)
     .build()?;
 
 let client = EstClient::new(config).await?;
 ```
+
+`EstClient::new` runs the bootstrap (RFC 7030 Section 4.1.1):
+
+1. It fetches `/cacerts` over TLS, without verifying the server. This request has no credentials, no
+   client certificate and none of the additional headers.
+2. It calls the callback with the fingerprint of each currently valid CA certificate in the response.
+3. The accepted certificates become the only trust anchors of the client. At least one is needed. The
+   other certificates of the response are not used.
+
+The client uses new connections for everything else, and verifies the server on each of them against the
+accepted certificates, host name included. If a step fails, `new` returns an error and nothing else is
+sent.
+
+**Window:** The bootstrap, with the answers of the callback, has to finish within 24 hours after the call
+of `trust_bootstrap`. Use `trust_bootstrap_with_ttl` for another time. A client that was created in time
+keeps working after that. The trust anchors are in memory only, so each new client fetches the
+certificates and asks the callback again. For permanent use, store the CA certificate and configure it with
+`trust_explicit`.
+
+**Root or issuing CA:** Either fingerprint works. If only the root CA is accepted, the server has to send
+its intermediate certificates in the TLS handshake. If the issuing CA is accepted, it does not.
+
+**New CA key:** A fingerprint belongs to one certificate. After a CA key rollover, the new CA certificate has
+another fingerprint. A client that accepts only the old one can create no verified connection to a server
+whose certificate comes from the new CA key, unless the server sends the certificate that links the new key
+to the old one (NewWithOld) in the TLS handshake. The one in `/cacerts` is not used for this. During a
+rollover, accept both fingerprints in the callback, or use `trust_explicit` with both CA certificates. The
+configuration file of `est-enroll` has room for one fingerprint.
+
+**Encoding:** The fingerprint covers the certificate as this library encodes it. For a CA certificate that is
+not strict DER, it differs from the one that other tools show, so comparing with that one refuses the certificate.
+
+**Restrictions in the CA certificate:** To be offered to the callback, a certificate has to be a CA in its basic
+constraints, allow certificate signing if it has a key usage, and be valid at that time. Later connections use only
+the name, the key and the name constraints of an accepted certificate. Its end of validity, path length, extended key
+usage and unknown critical extensions limit nothing.
+
+**Limits:** `new` also returns an error if
+
+- the server URL has a user name, a password or a query
+- the response takes longer than the request timeout, is larger than 1 MiB, or has any status but 200
+- the response has more than 32 certificates, those in other formats included, or more than 32 CRLs
+- the server redirects to another origin, or more than 10 times
+- `HTTPS_PROXY` or `ALL_PROXY` (or the lower-case name) is an `https` proxy with a user name or password. Proxies
+  from other sources are not checked, for example from the system settings if your application enables the
+  `system-proxy` feature of `reqwest`
+
+**Servers that do not work with bootstrap mode:** Some servers conform to RFC 7030 and are refused:
+
+| Server | What to do |
+|--------|------------|
+| Its TLS certificate comes from another CA than the accepted one, for example a public CA | Trust the CA of the TLS certificate with `trust_explicit`, or use the WebPKI roots |
+| It is authorized by `id-kp-cmcRA`, and its certificate has another host name | Use a URL with a name from the certificate |
+| Its certificate has an extended key usage without `serverAuth` | New server certificate |
+| It needs a client certificate or HTTP authentication for `/cacerts` | Use `trust_explicit` |
+| It redirects `/cacerts` to another origin | Configure the URL of the target |
+| It has more than 32 certificates in `/cacerts` | Use `trust_explicit` |
+
+A server certificate that has its host name in the common name only, without a subject alternative name, is
+refused too, and so is a CA certificate without basic constraints, such as a version 1 certificate.
+
+To look at the certificates before you decide, fetch them with `BootstrapClient`, see
+[Secure Bootstrap Process](security.md#secure-bootstrap-process).
 
 ---
 
@@ -265,35 +320,52 @@ The library uses rustls with secure defaults. Cipher suites are automatically se
 
 ### Custom Verification Callbacks
 
-For bootstrap mode with custom verification:
+In [bootstrap mode](#bootstrap-mode), the callback decides which CA certificates the client trusts. It gets the
+SHA-256 fingerprint as `&[u8; 32]` and returns `true` to accept the certificate:
 
 ```rust
-use usg_est_client::{EstClientConfig, TrustAnchors, BootstrapConfig};
+use std::time::Duration;
+use usg_est_client::bootstrap::BootstrapClient;
+use usg_est_client::{EstClient, EstClientConfig};
+
+// Two CA certificates, for example during a CA key rollover
+let accepted = [
+    BootstrapClient::parse_fingerprint(&std::env::var("EST_CA_FINGERPRINT")?)?,
+    BootstrapClient::parse_fingerprint(&std::env::var("EST_NEW_CA_FINGERPRINT")?)?,
+];
 
 let config = EstClientConfig::builder()
     .server_url("https://est.example.com")?
-    .trust_anchors(TrustAnchors::Bootstrap(BootstrapConfig {
-        verify_fingerprint: Box::new(|fingerprint| {
-            // Custom verification logic
-            let expected = hex::decode("ABCD...").unwrap();
-            fingerprint == expected.as_slice()
-        }),
-    }))
+    .trust_bootstrap_with_ttl(
+        move |fingerprint| accepted.contains(fingerprint),
+        Duration::from_secs(10 * 60),
+    )
     .build()?;
+
+let client = EstClient::new(config).await?;
 ```
+
+- Compare the fingerprint with one from another source than the EST server. A callback that always returns
+  `true` trusts whoever answers.
+- The callback runs on a blocking thread of the tokio runtime, so it may ask a person. If the window ends first,
+  `new` returns an error, and no further fingerprint is asked about.
+- A callback that has not returned keeps its thread, and dropping the tokio runtime waits for it. With
+  `#[tokio::main]`, the program does not exit until then. Give a callback that can block a time limit of its own.
+- If the callback panics, `new` returns an error.
 
 ### Channel Binding
 
-Enable TLS channel binding for challenge-password (per RFC 7030 Section 3.5):
+Mark that the CSR has a channel binding value (RFC 7030 Section 3.5):
 
 ```rust
 let config = EstClientConfig::builder()
     .server_url("https://est.example.com")?
-    .channel_binding(true)
+    .enable_channel_binding()
     .build()?;
 ```
 
-When enabled, the `tls-unique` channel binding value is included in the CSR challenge-password attribute.
+This setting only writes a reminder to the debug log. It adds nothing to the CSR: your program
+must put the value in the challenge-password attribute.
 
 ---
 
@@ -341,25 +413,17 @@ let config = EstClientConfig::builder()
 ### IoT Device Bootstrap
 
 ```rust
-use usg_est_client::bootstrap::BootstrapClient;
+// The SHA-256 fingerprint of the CA certificate, 32 bytes from the manufacturer
+let expected_fp: [u8; 32] = *include_bytes!("../fingerprint.bin");
 
-// Phase 1: Bootstrap with fingerprint verification
-let bootstrap = BootstrapClient::new("https://est.iot.company.com")?;
-let (ca_certs, fps) = bootstrap.fetch_ca_certs().await?;
-
-// Verify against manufacturer-provided fingerprint
-let expected_fp = include_bytes!("../fingerprint.bin");
-assert_eq!(&fps[0], expected_fp);
-
-// Phase 2: Regular enrollment
 let config = EstClientConfig::builder()
     .server_url("https://est.iot.company.com")?
-    .trust_explicit(ca_certs.to_pem_vec()?)
-    .http_auth(HttpAuth {
-        username: device_id,
-        password: device_secret,
-    })
+    .trust_bootstrap(move |fingerprint| *fingerprint == expected_fp)
+    .http_auth(device_id, device_secret)
     .build()?;
+
+// Verifies the CA first. The password goes to a verified server only.
+let client = EstClient::new(config).await?;
 ```
 
 ---
@@ -374,10 +438,11 @@ let result = EstClientConfig::builder()
     .server_url("not-a-url");
 assert!(result.is_err());
 
-// Non-HTTPS URL
-let result = EstClientConfig::builder()
-    .server_url("http://est.example.com");
-// Still accepts but should use HTTPS in production
+// Non-HTTPS URL: the builder accepts it, but EstClient::new returns an error
+let config = EstClientConfig::builder()
+    .server_url("http://est.example.com")?
+    .build()?;
+assert!(EstClient::new(config).await.is_err());
 
 // Missing server URL
 let result = EstClientConfig::builder()
@@ -417,7 +482,7 @@ let config = EstClientConfig::builder()
     })
     .trust_explicit(vec![ca_pem])
     .timeout(Duration::from_secs(60))
-    .channel_binding(true)
+    .enable_channel_binding()
     .build()?;
 
 let client = EstClient::new(config).await?;

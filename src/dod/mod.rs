@@ -15,23 +15,32 @@
 //!
 //! ## DoD Root CAs
 //!
-//! As of 2025, the following DoD Root CAs are active:
+//! These DoD Root CAs are embedded and are the default trust anchors of
+//! [`DodChainValidator`]:
 //!
 //! - **DoD Root CA 3**: Valid until December 30, 2029
 //! - **DoD Root CA 4**: Valid until July 25, 2032
 //! - **DoD Root CA 5**: Valid until June 14, 2041
-//! - **DoD Root CA 6**: Newest root CA (issued 2024)
+//! - **DoD Root CA 6**: Valid until January 24, 2053
+//!
+//! Trust anchors that the caller supplies replace them. The embedded roots are not used
+//! for TLS: configure the trust of the EST server in [`crate::EstClientConfig`], as in the
+//! example below.
+//!
+//! ## Chain Validation
+//!
+//! [`DodChainValidator`] verifies the signature of every certificate up to a trust anchor,
+//! see [`validation`].
 //!
 //! ## Certificate Policies
 //!
 //! DoD certificates assert one or more certificate policy OIDs under the arc:
 //! **2.16.840.1.101.2.1.11**
 //!
-//! Common policies include:
-//! - Medium Assurance (2.16.840.1.101.2.1.11.36)
-//! - Medium Hardware (2.16.840.1.101.2.1.11.18)
-//! - High Assurance (2.16.840.1.101.2.1.11.42)
-//! - PIV Authentication (2.16.840.1.101.2.1.11.10, 2.16.840.1.101.2.1.11.20)
+//! [`policies`] lists them, from the DoD X.509 Certificate Policy, version 11. The groups in
+//! use are Medium Software, Medium Hardware, Medium NPE and Internal NPE (devices and
+//! services), see [`DodPolicyGroup`]. [`DodChainValidator`] can require a policy, a group or
+//! an assurance level.
 //!
 //! ## CAC/PIV Smart Cards
 //!
@@ -67,7 +76,7 @@
 //!
 //! - [DoD PKI Management](https://crl.gds.disa.mil/)
 //! - [DoD Cyber Exchange PKI](https://public.cyber.mil/pki-pke/)
-//! - [DoD Certificate Policy](https://dl.dod.cyber.mil/wp-content/uploads/pki-pke/pdf/Unclass-DoD_X.509_Certificate_Policy_v10.7_Jun_3_21.pdf)
+//! - DoD X.509 Certificate Policy, version 11 (15 December 2025), on the DoD Cyber Exchange
 
 #[cfg(feature = "dod-pki")]
 pub mod roots;
@@ -83,14 +92,17 @@ pub mod validation;
 
 // Re-export commonly used types
 #[cfg(feature = "dod-pki")]
-pub use roots::{DodRootCa, load_dod_root_cas, validate_dod_chain};
+pub use roots::{DodRootCa, load_dod_root_cas, load_root_cas_from_pem, validate_dod_chain};
 
 #[cfg(feature = "dod-pki")]
 pub use policies::{
-    DOD_CARD_AUTH, DOD_COMMON_AUTH, DOD_CONTENT_SIGNING, DOD_DEVICE, DOD_HIGH_ASSURANCE,
-    DOD_MEDIUM_ASSURANCE, DOD_MEDIUM_HARDWARE, DOD_PIV_AUTH, DOD_PIV_AUTH_HARDWARE, DOD_POLICY_ARC,
-    DodCertificatePolicy, PolicyUse, extract_dod_policies, has_dod_policy, parse_dod_policy,
-    validate_dod_policy, validate_policy_for_use,
+    DOD_ADMIN, DOD_INTERNAL_NPE_112, DOD_INTERNAL_NPE_128, DOD_INTERNAL_NPE_192, DOD_LEGACY_MEDIUM,
+    DOD_LEGACY_MEDIUM_2048, DOD_LEGACY_MEDIUM_HARDWARE, DOD_LEGACY_MEDIUM_HARDWARE_2048,
+    DOD_LEGACY_MEDIUM_NPE, DOD_LEGACY_PIV_AUTH, DOD_LEGACY_PIV_AUTH_2048, DOD_MEDIUM_112,
+    DOD_MEDIUM_128, DOD_MEDIUM_192, DOD_MEDIUM_HARDWARE_112, DOD_MEDIUM_HARDWARE_128,
+    DOD_MEDIUM_HARDWARE_192, DOD_MEDIUM_NPE_112, DOD_MEDIUM_NPE_128, DOD_MEDIUM_NPE_192,
+    DOD_PEER_INTEROP, DOD_POLICY_ARC, DodCertificatePolicy, DodPolicyGroup, extract_dod_policies,
+    has_dod_policy, parse_dod_policy, validate_dod_policy,
 };
 
 #[cfg(all(feature = "dod-pki", feature = "pkcs11"))]

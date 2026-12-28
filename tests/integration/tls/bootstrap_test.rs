@@ -15,43 +15,56 @@
 
 //! Integration tests for bootstrap/TOFU mode
 
-use crate::integration::MockEstServer;
+use super::est_tls_server::{EstTlsServer, Identity, Reply, response};
 use std::fs;
+use std::sync::Arc;
 use usg_est_client::bootstrap::BootstrapClient;
+
+/// A server with this identity that answers every request with the CA fixture.
+fn ca_certs_server(identity: Arc<Identity>) -> EstTlsServer {
+    let ca_certs_base64 = fs::read_to_string("tests/fixtures/pkcs7/valid-cacerts.b64")
+        .expect("Failed to load CA certs fixture");
+    EstTlsServer::start(move |_| Reply {
+        identity: identity.clone(),
+        response: response(
+            "200 OK",
+            "Content-Type: application/pkcs7-mime\r\nContent-Transfer-Encoding: base64\r\n",
+            &ca_certs_base64,
+        ),
+    })
+}
 
 #[tokio::test]
 async fn test_bootstrap_mode_ca_cert_retrieval() {
-    // Start mock server
-    let mock = MockEstServer::start().await;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
-    // Load CA certs fixture
-    let ca_certs_base64 = fs::read_to_string("tests/fixtures/pkcs7/valid-cacerts.b64")
-        .expect("Failed to load CA certs fixture");
-    mock.mock_cacerts(&ca_certs_base64).await;
+    // The certificate is for another host and from an unknown CA, which bootstrap mode accepts
+    let certificate = CertificateDer::from_pem_file("tests/fixtures/certs/server.pem").unwrap();
+    let key = PrivateKeyDer::from_pem_file("tests/fixtures/certs/server-key.pem").unwrap();
+    let server = ca_certs_server(Arc::new(Identity {
+        chain: vec![certificate],
+        key,
+    }));
 
     // Create bootstrap client
-    let bootstrap = BootstrapClient::new(mock.url()).expect("Bootstrap client creation failed");
+    let bootstrap = BootstrapClient::new(server.url()).expect("Bootstrap client creation failed");
 
     // Test: Fetch CA certs without verification (TOFU)
-    let result = bootstrap.fetch_ca_certs().await;
+    let (certs, fingerprints) = bootstrap.fetch_ca_certs().await.expect("Fetch failed");
 
-    // Note: May fail due to PKCS#7 format issues, but demonstrates the API
-    if result.is_err() {
-        eprintln!(
-            "Bootstrap fetch skipped due to fixture format: {:?}",
-            result.err()
-        );
-        return;
-    }
+    // Should have the certificate of the fixture and its fingerprint
+    assert_eq!(certs.len(), 1, "Should retrieve the CA certificate");
+    assert_eq!(fingerprints.len(), 1, "Should have matching fingerprints");
+    let cn = BootstrapClient::get_subject_cn(certs.iter().next().unwrap());
+    assert_eq!(cn.as_deref(), Some("EST Test CA"));
 
-    let (certs, fingerprints) = result.unwrap();
-
-    // Should have certificates and fingerprints
-    assert!(!certs.is_empty(), "Should retrieve CA certificates");
-    assert_eq!(
-        certs.len(),
-        fingerprints.len(),
-        "Should have matching fingerprints"
+    // One request for the CA certificates
+    let connections = server.connections();
+    assert_eq!(connections.len(), 1);
+    let request = &connections[0].request;
+    assert!(
+        request.starts_with("GET /.well-known/est/cacerts "),
+        "{request}"
     );
 }
 
@@ -177,62 +190,47 @@ async fn test_fingerprint_verification_callback() {
     );
 }
 
+#[cfg(feature = "csr-gen")]
 #[tokio::test]
 async fn test_tofu_flow_end_to_end() {
+    use super::est_tls_server::pki::{Ca, pem};
+    use der::Encode;
+
     // This test demonstrates the complete TOFU (Trust On First Use) flow:
     // 1. Bootstrap client fetches CA certs without verification
     // 2. User verifies fingerprints out-of-band
     // 3. Client is configured with verified CA certs
 
-    // Start mock server
-    let mock = MockEstServer::start().await;
-
-    let ca_certs_base64 = fs::read_to_string("tests/fixtures/pkcs7/valid-cacerts.b64")
-        .expect("Failed to load CA certs fixture");
-    mock.mock_cacerts(&ca_certs_base64).await;
+    // Start a server whose certificate comes from the CA in its response
+    let server = ca_certs_server(Ca::fixture().issue("127.0.0.1"));
 
     // Step 1: Bootstrap - fetch CA certs
-    let bootstrap = BootstrapClient::new(mock.url()).expect("Bootstrap client creation failed");
+    let bootstrap = BootstrapClient::new(server.url()).expect("Bootstrap client creation failed");
+    let (ca_certs, fingerprints) = bootstrap.fetch_ca_certs().await.expect("Fetch failed");
 
-    let fetch_result = bootstrap.fetch_ca_certs().await;
-
-    if fetch_result.is_err() {
-        eprintln!(
-            "TOFU test skipped due to fixture format: {:?}",
-            fetch_result.err()
-        );
-        return;
-    }
-
-    let (ca_certs, fingerprints) = fetch_result.unwrap();
-
-    // Step 2: Display fingerprints for user verification
-    for (i, fp) in fingerprints.iter().enumerate() {
-        let formatted = BootstrapClient::format_fingerprint(fp);
-        eprintln!("CA {} fingerprint: {}", i + 1, formatted);
-    }
-
-    // Step 3: User would verify fingerprints out-of-band
+    // Step 2: User verifies the fingerprints out-of-band
     // (e.g., phone call, secure channel, pre-configured values)
-    // For this test, we simulate acceptance
+    assert_eq!(fingerprints, [Ca::fixture().fingerprint()]);
 
-    // Step 4: Create production EST client with verified CA certs
-    // Convert certificates to DER format (trust_explicit accepts DER or PEM)
-    use der::Encode;
-    let ca_cert_ders: Vec<Vec<u8>> = ca_certs
+    // Step 3: Create production EST client with verified CA certs
+    let ca_cert_pems: Vec<Vec<u8>> = ca_certs
         .iter()
-        .map(|cert| cert.to_der().expect("DER encoding failed"))
+        .map(|cert| pem("CERTIFICATE", &cert.to_der().expect("DER encoding failed")))
         .collect();
 
     let config = usg_est_client::EstClientConfig::builder()
-        .server_url(mock.url())
+        .server_url(server.url())
         .expect("Valid URL")
-        .trust_explicit(ca_cert_ders)
+        .trust_explicit(ca_cert_pems)
         .build()
         .expect("Config creation failed");
 
-    // Now the client trusts the CA certs
-    let _client = usg_est_client::EstClient::new(config).await;
+    // Now the client trusts the CA certs, and the server proves that it has one from them
+    let client = usg_est_client::EstClient::new(config)
+        .await
+        .expect("Client creation failed");
+    let verified = client.get_ca_certs().await.expect("Verified fetch failed");
+    assert_eq!(verified.len(), 1);
 
     // TOFU flow complete!
 }

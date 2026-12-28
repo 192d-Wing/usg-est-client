@@ -8,7 +8,7 @@ Add `usg-est-client` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-usg-est-client = "2.1"
+usg-est-client = "3.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -18,7 +18,7 @@ The library supports optional features:
 
 ```toml
 [dependencies]
-usg-est-client = { version = "2.1", features = ["csr-gen"] }
+usg-est-client = { version = "3.0", features = ["csr-gen"] }
 ```
 
 - `csr-gen` (default): Enables CSR generation helpers using the `rcgen` crate
@@ -28,7 +28,7 @@ To use the library without CSR generation:
 
 ```toml
 [dependencies]
-usg-est-client = { version = "2.1", default-features = false }
+usg-est-client = { version = "3.0", default-features = false }
 ```
 
 ## Basic Usage
@@ -237,6 +237,10 @@ for (i, fp) in fingerprints.iter().enumerate() {
 // After user verifies fingerprints, use the CA certificates
 // to configure the regular EstClient
 ```
+
+If you already have the fingerprint, configure the `EstClient` with `trust_bootstrap`. It fetches the CA
+certificates and trusts only those that your callback accepts, see
+[Bootstrap Mode](configuration.md#bootstrap-mode).
 
 ## Error Handling
 

@@ -67,7 +67,8 @@ let config = EstClientConfig::builder()
 **Security considerations:**
 - Protects private key in transit (only certificate is sent)
 - Provides mutual authentication
-- Required for re-enrollment operations
+- Some servers require it for re-enrollment (RFC 7030 Section 3.3.2). The Windows service does not
+  use the enrolled certificate for this
 
 **Private Key Protection:**
 ```rust
@@ -150,24 +151,35 @@ for (i, fp) in fingerprints.iter().enumerate() {
 
 **3. Only proceed after verification:**
 ```rust
-// After out-of-band verification
+use x509_cert::der::{EncodePem, pem::LineEnding};
+
+// `verified` has the fingerprints that you compared. Trust no other certificate.
+let mut anchors = Vec::new();
+for (cert, fp) in ca_certs.iter().zip(&fingerprints) {
+    if verified.contains(fp) {
+        anchors.push(cert.to_pem(LineEnding::LF)?.into_bytes());
+    }
+}
+
 let config = EstClientConfig::builder()
     .server_url("https://est.example.com")?
-    .trust_explicit(ca_certs.to_pem_vec()?)
+    .trust_explicit(anchors)
     .build()?;
 ```
+
+If you have the fingerprint before you start, use `trust_bootstrap` instead: `EstClient::new` then does all
+three steps. See [Bootstrap Mode](configuration.md#bootstrap-mode) for its limits.
 
 ### Limits of `BootstrapClient`
 
 `BootstrapClient` verifies no server certificate; the fingerprints decide. It returns an error if
 
-- the server of an `https` URL does not support TLS 1.3
+- the server URL is not an `https` URL
+- the server does not support TLS 1.3
 - the whole response takes longer than 30 seconds, or is larger than 1 MiB
-- the server redirects from `https` to `http`, or more than 10 times
+- the server redirects to anything but an `https` URL, or more than 10 times
 - the server URL has a user name or password
 - with the `fips` feature, the TLS provider of the process is not in FIPS mode
-
-Use an `https` URL. An `http` URL is accepted, but then the connection has no TLS at all.
 
 ### Bootstrap Threats
 
@@ -183,16 +195,19 @@ Use an `https` URL. An `http` URL is accepted, but then the connection has no TL
 
 **Bootstrap Authentication:**
 ```rust
-// Even during bootstrap, use authentication if available
-let bootstrap_config = EstClientConfig::builder()
+// 32 bytes, from another source than the EST server
+let expected = BootstrapClient::parse_fingerprint(&std::env::var("EST_CA_FINGERPRINT")?)?;
+
+let config = EstClientConfig::builder()
     .server_url("https://est.example.com")?
-    .trust_any_insecure()  // Only during bootstrap
-    .http_auth(HttpAuth {
-        username: device_id,
-        password: device_secret,
-    })
+    .trust_bootstrap(move |fingerprint| *fingerprint == expected)
+    .http_auth(device_id, device_secret)
     .build()?;
 ```
+
+`EstClient::new` fetches and checks the CA certificates without the credentials. They are sent only to a server
+that is verified against an accepted certificate. Do not use `trust_any_insecure()` for the bootstrap: it sends the
+credentials to a server that nobody verified.
 
 ---
 
@@ -828,18 +843,22 @@ fn should_renew(cert: &Certificate) -> bool {
 The library validates URLs, but be aware:
 
 ```rust
-// ✅ HTTPS is enforced for security
+// ✅ HTTPS
 let config = EstClientConfig::builder()
     .server_url("https://est.example.com")?
     .build()?;
 
-// ⚠️ HTTP is allowed but insecure
+// ❌ HTTP: the builder accepts the URL, but EstClient::new returns an error
 let config = EstClientConfig::builder()
-    .server_url("http://est.example.com")?  // No TLS!
+    .server_url("http://est.example.com")?
     .build()?;
+assert!(EstClient::new(config).await.is_err());
 ```
 
-**Always use HTTPS in production.**
+With `trust_any_insecure()`, which is for tests only, `EstClient` accepts `http` URLs.
+
+`EstClient` follows redirects within the same origin (scheme, host and port) only, except with
+`trust_any_insecure()`. See [Server URL](configuration.md#server-url-required).
 
 ### CSR Validation
 
@@ -1047,16 +1066,15 @@ let config = RevocationConfig::builder()
 
 #### Example 4: DoD PKI Validation with Revocation
 
+Needs the features `dod-pki` and `revocation`.
+
 ```rust
-use usg_est_client::dod::{DodPkiValidator, DodValidationOptions};
+use usg_est_client::dod::{DodChainValidator, DodPolicyGroup, ValidationOptions};
 use usg_est_client::revocation::{RevocationChecker, RevocationConfig};
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Load DoD CA certificates
-    let dod_roots = load_dod_root_certificates()?;
-
     // Configure revocation checking. Only CRLs are read, OCSP is not supported.
     let revocation_config = RevocationConfig::builder()
         .enable_crl(true)
@@ -1066,36 +1084,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let revocation_checker = RevocationChecker::new(revocation_config);
 
-    // Configure DoD validator with revocation checking
-    let options = DodValidationOptions {
-        check_revocation: true,
-        ..Default::default()
-    };
+    // DoD Root CA 3 to 6 are embedded and are the default trust anchors
+    let options = ValidationOptions::builder()
+        .require_policy_group(DodPolicyGroup::MediumNpe)  // A device certificate
+        .check_revocation(true)
+        .fail_on_unknown_revocation(true)  // Otherwise only a warning in the result
+        .build();
 
-    let validator = DodPkiValidator::new(dod_roots, options);
+    let validator = DodChainValidator::with_options(options)?;
 
-    // Load certificate chain to validate
+    // Load the certificate and the issuing CAs. A root among them has no effect.
     let cert = load_certificate("dod_end_entity.pem")?;
     let intermediates = load_intermediate_certificates()?;
 
-    // Validate with revocation checking
+    // An error if any check fails
     let result = validator
         .validate_async(&cert, &intermediates, Some(&revocation_checker))
         .await?;
 
-    if result.valid {
-        println!("DoD certificate validated successfully!");
-        println!("Chain length: {}", result.chain.len());
-    } else {
-        println!("Validation failed");
-        for error in &result.errors {
-            eprintln!("  - {}", error);
-        }
+    println!("Chain of {} certificates ends at {:?}", result.chain.len(), result.root_ca);
+    for warning in &result.warnings {
+        eprintln!("  Warning: {}", warning);
     }
 
     Ok(())
 }
 ```
+
+**What is checked:**
+
+- The signature of every certificate below the trust anchor, and the
+  [path rules](#certificate-path-validation-rfc-5280) of the `validation` feature, which
+  `dod-pki` enables. The chain ends only at a certificate that is identical to a trust anchor.
+- Trust anchors are the embedded DoD Root CAs 3, 4, 5 and 6. Roots that you supply with
+  `trust_anchors_pem()` or `add_trust_anchor()` **replace** them. Every certificate in a PEM
+  bundle becomes a trust anchor, so keep only the roots in it.
+- Policies, only if you require them with `require_policy()`, `require_policy_group()` or
+  `min_assurance_level()`. The names follow the DoD X.509 Certificate Policy, version 11. The
+  levels 0 to 2 are a scale of this library.
+- Revocation, only in `validate_async()` and only if `check_revocation` is set.
+
+**Which policies count:** a policy of the end-entity certificate counts only if every CA
+certificate between it and the trust anchor asserts it too, or asserts anyPolicy and no
+inhibitAnyPolicy extension above forbids that. Policy mapping is not supported: a policy that
+such a CA names in a policy mapping, on either side, does not count. This is stricter than
+RFC 5280, so a certificate that another validator accepts for a policy can be refused here.
+
+**Not checked:** the strength of the key in the end-entity certificate, and whether its key
+usage and extended key usage fit your purpose.
+
+**How long it can take:** `validate_async()` asks for the CRLs of up to 9 certificates (a chain
+has at most 10, and the trust anchor is not checked) and tries up to 8 CRL addresses for each.
+Each download has 10 seconds by default, with name lookup, redirects and body. So the downloads
+can take about 12 minutes in the worst case, if no server answers. `ocsp_timeout` in
+`RevocationConfig` is the limit for one CRL download, in spite of its name, and lowers this
+time in proportion. If it is too short for a large CRL, the status is unknown.
+
+Your application has to call the validator. `EstClient` and the auto-enrollment service do not
+use it, and the configuration file has no setting for it.
 
 #### Example 5: High-Security Hard-Fail Mode
 
@@ -1174,11 +1220,6 @@ fn load_certificate(path: &str) -> Result<x509_cert::Certificate, Box<dyn std::e
 }
 
 fn load_intermediate_certificates() -> Result<Vec<x509_cert::Certificate>, Box<dyn std::error::Error>> {
-    // Implementation details...
-    todo!()
-}
-
-fn load_dod_root_certificates() -> Result<Vec<x509_cert::Certificate>, Box<dyn std::error::Error>> {
     // Implementation details...
     todo!()
 }

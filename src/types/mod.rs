@@ -30,6 +30,7 @@ pub use cmc_full::{
     TaggedRequest,
 };
 pub use csr_attrs::CsrAttributes;
+pub(crate) use pkcs7::parse_certs_only_at_most;
 pub use pkcs7::{CaCertificates, parse_certs_only};
 
 use std::time::Duration;

@@ -93,6 +93,14 @@ Any environment variable can be referenced. If the variable is not found, it is 
 common_name = "${MY_CUSTOM_CN}"
 ```
 
+`${VARIABLE_NAME:default}` gives a value to use if the variable is not set. The default ends
+at the first `}`:
+
+```toml
+[server]
+url = "${EST_SERVER_URL:https://est.example.com}"
+```
+
 ### Examples
 
 ```toml
@@ -126,10 +134,6 @@ ca_label = "machines"
 
 # Request timeout in seconds (default: 60)
 timeout_seconds = 60
-
-# Enable TLS channel binding per RFC 7030 Section 3.5
-# Places tls-unique value in CSR challenge-password field
-channel_binding = true
 ```
 
 ### [trust]
@@ -163,35 +167,33 @@ Authentication credentials for EST server.
 
 ```toml
 [authentication]
-# Authentication method: "none", "http_basic", "client_cert", or "auto"
-method = "auto"
+# Authentication method: "none", "http_basic" or "client_cert"
+method = "http_basic"
 
 # --- HTTP Basic Authentication ---
 username = "${COMPUTERNAME}$"
 password_source = "env:EST_PASSWORD"
 
-# --- Client Certificate Authentication ---
-# Option 1: Windows certificate store (Windows only)
-cert_store = "LocalMachine\\My"
-cert_thumbprint = "auto"  # or specific thumbprint
-
-# Option 2: PEM files
-cert_path = "C:\\ProgramData\\Department of War\\EST\\client.pem"
-key_path = "C:\\ProgramData\\Department of War\\EST\\client.key"
+# --- Client Certificate Authentication (PEM files) ---
+# method = "client_cert"
+# cert_path = "C:\\ProgramData\\Department of War\\EST\\client.pem"
+# key_path = "C:\\ProgramData\\Department of War\\EST\\client.key"
 ```
+
+The service uses the same method for the first enrollment and for each renewal.
 
 **Authentication Methods:**
 
 - **`none`**: No authentication (rarely used, only for open enrollment)
 - **`http_basic`**: Username/password in Authorization header
 - **`client_cert`**: TLS client certificate (mutual TLS)
-- **`auto`**: Try client_cert first, fallback to http_basic
 
 **Password Sources:**
 
 - **`env:VARIABLE_NAME`**: Read from environment variable
 - **`file:/path/to/file`**: Read from file (first line, trimmed)
-- **`credential_manager`**: Windows Credential Manager (Windows only, planned)
+- **`credential_manager`**: Windows Credential Manager (Windows only), with the server URL
+  as target. **`credential_manager:TARGET`** uses another target
 
 ### [certificate]
 
@@ -215,27 +217,17 @@ dns = [
     "alias.example.com"
 ]
 ip = ["192.168.1.100", "10.0.1.100"]
-include_ip = true  # Auto-detect local IPs
 
 [certificate.key]
 # Key algorithm: "ecdsa-p256", "ecdsa-p384", "rsa-2048", "rsa-3072", "rsa-4096"
 # Used by the Windows service only: est-enroll ignores it and makes ECDSA P-384 keys.
 algorithm = "ecdsa-p256"
 
-# Key provider: "software", "cng", "tpm", "pkcs11"
-provider = "software"
-
-# Mark private key as non-exportable (CNG/TPM only)
-non_exportable = true
-
-# Enable TPM key attestation (requires server support)
-attestation = false
-
 [certificate.extensions]
 # Key usage flags
 key_usage = ["digital_signature", "key_encipherment"]
 
-# Extended key usage OIDs
+# Extended key usage
 extended_key_usage = ["client_auth", "server_auth"]
 ```
 
@@ -250,22 +242,15 @@ extended_key_usage = ["client_auth", "server_auth"]
 Only the Windows service uses this setting. `est-enroll` ignores it and makes ECDSA P-384
 keys, so a CA that allows only P-256 refuses its requests.
 
-**Key Providers:**
+**Key Storage:** the service always makes keys in Windows CNG that cannot be exported. To
+keep them in the TPM, set `storage.cng_provider`.
 
-- **`software`**: In-memory or file-based keys (cross-platform)
-- **`cng`**: Windows Cryptography Next Generation (Windows only, Phase 11.2)
-- **`tpm`**: Trusted Platform Module (hardware-backed, Phase 11.2)
-- **`pkcs11`**: PKCS#11 HSM (hardware security module, Phase 11.2)
+**Key Usage:** `digital_signature`, `key_encipherment` and `key_agreement`
 
-**Extended Key Usage:**
+**Extended Key Usage:** `client_auth` and `server_auth`
 
-- `server_auth`: TLS server authentication
-- `client_auth`: TLS client authentication
-- `code_signing`: Code signing
-- `email_protection`: S/MIME email
-- `time_stamping`: Timestamping
-- `ocsp_signing`: OCSP response signing
-- `smart_card_logon`: Smart card logon (Windows)
+Other usages are refused, because the service cannot request them. Set them in the profile
+of the CA.
 
 ### [renewal]
 
@@ -278,23 +263,13 @@ enabled = true
 
 # Days before expiration to trigger renewal
 threshold_days = 30
-
-# Hours between certificate expiration checks
-check_interval_hours = 6
-
-# Maximum renewal retry attempts
-max_retries = 5
-
-# Minutes between retry attempts (base for exponential backoff)
-retry_delay_minutes = 30
 ```
 
 **Renewal Logic:**
 
-1. Background service checks certificate expiration every `check_interval_hours`
-2. If certificate expires within `threshold_days`, renewal is triggered
-3. If renewal fails, retry with exponential backoff (base = `retry_delay_minutes`)
-4. After `max_retries` failures, log error and wait until next check interval
+1. The service checks the certificate every hour
+2. If the certificate expires within `threshold_days`, renewal is triggered
+3. If renewal fails, the service logs the error and tries again at the next check
 
 ### [storage]
 
@@ -302,17 +277,11 @@ Certificate and key storage configuration.
 
 ```toml
 [storage]
-# --- Windows Certificate Store (Windows only) ---
 windows_store = "LocalMachine\\My"
 friendly_name = "EST Machine Certificate"
 
-# --- PEM Files (cross-platform) ---
-cert_path = "C:\\ProgramData\\Department of War\\EST\\machine.pem"
-key_path = "C:\\ProgramData\\Department of War\\EST\\machine.key"
-chain_path = "C:\\ProgramData\\Department of War\\EST\\chain.pem"
-
-# Archive old certificates instead of deleting
-archive_old = true
+# CNG provider for the private key. This one keeps it in the TPM.
+# cng_provider = "Microsoft Platform Crypto Provider"
 ```
 
 **Windows Certificate Stores:**
@@ -322,47 +291,12 @@ archive_old = true
 - `CurrentUser\My`: User certificate store
 - `LocalMachine\TrustedPublisher`: Trusted publishers
 
-### [logging]
+### [logging] and [service]
 
-Logging and monitoring configuration.
-
-```toml
-[logging]
-# Log level: "debug", "info", "warn", "error"
-level = "info"
-
-# Log file path
-path = "C:\\ProgramData\\Department of War\\EST\\logs\\est-enroll.log"
-
-# Enable Windows Event Log integration (Windows only)
-windows_event_log = true
-
-# Enable JSON formatted logging (for log aggregation)
-json_format = false
-
-# Log rotation settings
-max_size_mb = 10
-max_files = 5
-```
-
-### [service]
-
-Windows Service configuration (Windows only).
-
-```toml
-[service]
-# Service start type: "automatic", "delayed", "manual", "disabled"
-start_type = "automatic"
-
-# Service account
-run_as = "LocalSystem"  # or "NetworkService", "DOMAIN\\ServiceAccount"
-
-# Service dependencies (must start before this service)
-dependencies = ["Tcpip", "Dnscache"]
-
-# Health check HTTP port (optional)
-health_check_port = 8080
-```
+You can leave these sections out. The service logs to the Windows Event Log and to stderr,
+at the level `info`. Set its start type, account and dependencies when you install it.
+Other values are refused: see
+[Settings That Are Refused](config-reference.md#settings-that-are-refused).
 
 ## Deployment Scenarios
 
@@ -385,7 +319,6 @@ Replace ADCS auto-enrollment for Windows domain workstations.
 - Stores certificate in `LocalMachine\My` with friendly name
 - Enables Windows Event Log for centralized monitoring
 - Auto-renewal 45 days before expiration
-- Client certificate re-enrollment after initial HTTP Basic enrollment
 
 ### Scenario 2: Web Servers
 
@@ -404,9 +337,8 @@ TLS certificates for web servers with multiple DNS names.
 
 - Multiple DNS SANs including wildcards
 - Specific IP addresses for direct access
-- TPM-backed keys with attestation
+- TPM-backed keys
 - 60-day renewal threshold (earlier than workstations)
-- JSON logging for SIEM integration
 
 ### Scenario 3: Kiosks and Embedded Devices
 
@@ -416,8 +348,6 @@ Minimal configuration for resource-constrained devices.
 
 - Simple certificate with hostname only
 - No Windows-specific features
-- Low log verbosity
-- Extended check intervals to reduce overhead
 
 **Configuration:** See [kiosk.toml](../examples/config/kiosk.toml)
 
@@ -425,8 +355,7 @@ Minimal configuration for resource-constrained devices.
 
 - Uses webpki trust (simpler deployment)
 - Software key provider (no HSM required)
-- Warn-level logging only
-- 24-hour check interval (vs 6 hours for workstations)
+- Renewal 14 days before the certificate expires
 
 ### Scenario 4: Initial Bootstrap
 
@@ -452,6 +381,12 @@ common_name = "${COMPUTERNAME}.newdeployment.com"
 
 **Important:** After successful bootstrap, switch to `explicit` trust mode with the retrieved CA certificate. Never use `bootstrap` mode in production long-term.
 
+Only the CA certificate with this fingerprint is trusted, and the TLS certificate of the EST server has to come from it.
+When the CA gets a new key, enrollment and renewal with the old fingerprint fail as soon as the server has a
+certificate from the new key, unless the server also sends the linking certificate (NewWithOld) in the TLS handshake.
+Use `explicit` with both CA certificates in the bundle during such a change. See
+[Bootstrap Mode](configuration.md#bootstrap-mode) for the servers that bootstrap mode refuses.
+
 ## Windows Integration
 
 ### Windows Certificate Store
@@ -469,7 +404,7 @@ When `storage.windows_store` is configured, certificates are stored in the Windo
 
 ### Windows CNG (Cryptography Next Generation)
 
-When `certificate.key.provider = "cng"`, private keys are stored using Windows CNG.
+The Windows service stores private keys using Windows CNG.
 
 **Benefits:**
 
@@ -482,19 +417,19 @@ When `certificate.key.provider = "cng"`, private keys are stored using Windows C
 
 ### Trusted Platform Module (TPM)
 
-When `certificate.key.provider = "tpm"`, private keys are stored in the TPM.
+With `storage.cng_provider = "Microsoft Platform Crypto Provider"`, private keys are stored
+in the TPM.
 
 **Benefits:**
 
 - Hardware root of trust
 - Keys never leave the TPM chip
-- Attestation capabilities (prove key is TPM-backed)
 - Resistance to software attacks
 
 **Requirements:**
 
 - TPM 2.0 chip
-- Windows 10/11 or Linux with tpm2-tools
+- Windows 10/11
 
 **Implementation Status:** Phase 11.2 (planned)
 
@@ -502,7 +437,7 @@ When `certificate.key.provider = "tpm"`, private keys are stored in the TPM.
 
 The enrollment client runs as a Windows Service for automatic background operation.
 
-**Service Name:** `EST-Enrollment` (planned)
+**Service Name:** `ESTAutoEnroll`
 
 **Service Features:**
 
@@ -516,7 +451,7 @@ The enrollment client runs as a Windows Service for automatic background operati
 
 ### Windows Event Log
 
-When `logging.windows_event_log = true`, events are written to Windows Event Log.
+The service writes events to the Windows Event Log.
 
 **Event Sources:**
 
@@ -554,7 +489,7 @@ The service runs as a Windows background service (or console application for deb
 
 ### Enrollment Workflow Implementation
 
-The [`perform_enrollment()`](../../src/bin/est-autoenroll-service.rs#L266) function implements the complete EST enrollment workflow:
+The [`perform_enrollment()`](../../src/auto_enroll/enrollment.rs) function implements the complete EST enrollment workflow:
 
 #### Step 1: Machine Identity Retrieval
 
@@ -601,7 +536,7 @@ let (csr_der, key_pair) = csr_builder.build()?;
 ```rust
 let est_config = config.to_est_client_config()?;
 let client = usg_est_client::EstClient::new(est_config).await?;
-let response = client.simple_enroll(&csr_der).await?;
+let response = client.simple_enroll_v2(&csr_der).await?;
 ```
 
 - Creates EST client with configured server URL and credentials
@@ -613,8 +548,8 @@ let response = client.simple_enroll(&csr_der).await?;
 
 ```rust
 let cert_der = match response {
-    EnrollmentResponse::Issued { certificate, .. } => certificate,
-    EnrollmentResponse::Pending { retry_after } => {
+    EnrollmentResultV2::Issued { certificate, .. } => certificate,
+    EnrollmentResultV2::Pending { retry_after } => {
         tracing::warn!("Enrollment is pending, retry after: {:?}", retry_after);
         return Err(EstError::operational("Enrollment pending, manual approval required"));
     }
@@ -636,85 +571,64 @@ let thumbprint = store.import_certificate(&cert_der, friendly_name)?;
 - Returns SHA-1 thumbprint for reference
 - Certificate is now available to Windows applications (IIS, RDP, etc.)
 
-#### Step 7: Private Key Storage (Temporary Workaround)
+#### Step 7: Private Key Storage
 
-```rust
-if let Some(key_path) = config.storage.as_ref().and_then(|s| s.key_path.as_ref()) {
-    let key_pem = key_pair.serialize_pem();
-    std::fs::write(key_path, key_pem)?;
-    tracing::warn!("Private key saved to disk (CNG integration not yet implemented)");
-}
-```
-
-**Current Limitation**: Windows CNG integration not yet implemented (blocked on TODO #5)
-
-**Temporary Solution**: Saves PEM-encoded private key to disk if `storage.key_path` is configured
-
-**Future Enhancement**: Will use Windows CNG to create key container and associate private key with certificate
+The private key stays in the CNG key container in which it was made. The service associates
+the container with the imported certificate and never writes the key to a file.
 
 ### Renewal Workflow Implementation
 
-The [`perform_renewal()`](../../src/bin/est-autoenroll-service.rs#L479) function implements the complete EST renewal workflow:
+The [`perform_renewal()`](../../src/auto_enroll/enrollment.rs) function implements the complete EST renewal workflow:
 
 #### Step 1: Certificate Retrieval
 
-```rust
-let store = CertStore::open_path(store_path)?;
-let existing_cert = match store.find_by_subject(cn)? {
-    Some(cert) => cert,
-    None => return Err(EstError::operational("No existing certificate found")),
-};
-```
+The service looks in the configured store for the certificates that it installed for
+`certificate.common_name`. It recognizes them by the name of their key container. Of those that
+have not expired, it takes the newest. It ignores other certificates, for example from ADCS, also
+if they have the same name.
 
-- Searches Windows Certificate Store by subject Common Name
-- Verifies certificate is present and accessible
-- Returns error if certificate not found (may need re-enrollment)
+#### Step 2: Check of the Issuer
 
-#### Step 2: Identity Extraction
-
-```rust
-let existing_cert_parsed = x509_cert::Certificate::from_der(&existing_cert.certificate)?;
-let subject_cn = BootstrapClient::get_subject_cn(&existing_cert_parsed)
-    .ok_or_else(|| EstError::operational("Could not extract CN from existing certificate"))?;
-```
-
-- Parses existing certificate DER encoding
-- Extracts Common Name from subject DN
-- Maintains identity continuity (same CN in renewed certificate)
+If the `/cacerts` response of the EST server does not include the issuer of the certificate, the
+service assumes that the server cannot renew it. It logs a warning and requests a new certificate
+through `/simpleenroll`, with the names in the configuration.
 
 #### Step 3: New CSR Generation
 
-```rust
-let mut csr_builder = usg_est_client::csr::CsrBuilder::new()
-    .common_name(&subject_cn);
-// Add all configured SANs, key usage, EKU...
-let (csr_der, key_pair) = csr_builder.build()?;
-```
+- Uses a new key
+- Copies the subject and the subject alternative names from the existing certificate, as RFC 7030
+  Section 4.2.2 requires
+- Takes the key algorithm, key usages and extended key usages from the configuration
 
-**Security Best Practice**: Always generate a NEW key pair for renewal
-
-- Uses same subject DN as existing certificate
-- Applies current configuration for SANs and extensions (may differ from original)
-- Generates fresh RSA key pair (forward secrecy)
+If you change the names in `[certificate]`, a renewal keeps the old ones. The service logs a warning
+if `certificate.san` differs from the names of the certificate. To request a certificate with the
+new names, delete all certificates that the service installed on this machine: it enrolls at its
+next check.
 
 #### Step 4: EST Re-enrollment
 
 ```rust
-let client = usg_est_client::EstClient::new(est_config).await?;
-let response = client.simple_reenroll(&csr_der).await?;
+let response = client.simple_reenroll_v2(&csr_der).await?;
 ```
 
 - Uses `/simplereenroll` endpoint instead of `/simpleenroll` (RFC 7030 §4.2.2)
-- Authenticates with existing certificate (proves ownership)
-- EST server validates existing certificate before issuing new one
+- Authenticates with the method in `[authentication]`, as at enrollment
+- RFC 7030 Section 3.3.2 wants the client to show the current certificate in TLS. The service does
+  not do this yet, and some servers refuse the renewal for this reason. After a refusal (a
+  4xx status other than 408, 425 and 429, or 501), the service logs a warning and requests a new
+  certificate through `/simpleenroll`, with the names in the configuration. With wrong
+  credentials, this makes two failed logins in each check
+- After another error, the service tries the renewal again at its next check
+- A certificate that has expired is not renewed: the service enrolls again through
+  `/simpleenroll`
 - Server may apply different validation rules for re-enrollment vs initial enrollment
 
 #### Step 5: Response Processing
 
 ```rust
 let new_cert_der = match response {
-    EnrollmentResponse::Issued { certificate, .. } => certificate,
-    EnrollmentResponse::Pending { retry_after } => {
+    EnrollmentResultV2::Issued { certificate, .. } => certificate,
+    EnrollmentResultV2::Pending { retry_after } => {
         tracing::warn!("Renewal is pending, retry after: {:?}", retry_after);
         return Err(EstError::operational("Renewal pending, manual approval required"));
     }
@@ -723,20 +637,7 @@ let new_cert_der = match response {
 
 Same response handling as enrollment (Issued or Pending)
 
-#### Step 6: Certificate Archival (Optional)
-
-```rust
-if config.storage.as_ref().map(|s| s.archive_old).unwrap_or(false) {
-    tracing::info!("Archiving old certificate: {}", existing_cert.thumbprint);
-    // Future: Mark certificate as archived in Windows store metadata
-}
-```
-
-- Configurable via `storage.archive_old` setting
-- Preserves audit trail of certificate history
-- **Current Status**: Logs intent, actual archival not yet implemented
-
-#### Step 7: New Certificate Import
+#### Step 6: New Certificate Import
 
 ```rust
 let thumbprint = store.import_certificate(&new_cert_der, friendly_name)?;
@@ -747,17 +648,9 @@ tracing::info!("Renewed certificate imported: {}", thumbprint);
 - Maintains same friendly name for consistency
 - New certificate replaces old certificate as current identity
 
-#### Step 8: New Key Storage
+#### Step 7: New Key Storage
 
-```rust
-if let Some(key_path) = config.storage.as_ref().and_then(|s| s.key_path.as_ref()) {
-    let key_pem = key_pair.serialize_pem();
-    std::fs::write(key_path, key_pem)?;
-}
-```
-
-- Overwrites old private key file with new key
-- Same limitation as enrollment: CNG integration needed
+The new key stays in its own CNG key container, as at enrollment.
 
 ### Renewal Triggers
 
@@ -776,7 +669,7 @@ if days_until_expiration <= threshold_days {
 
 **Configurable Settings:**
 - `renewal.threshold_days`: Days before expiration to trigger renewal (default: 30)
-- `renewal.check_interval_secs`: How often to check expiration (default: 3600 seconds = 1 hour)
+- The service checks every hour
 
 **Example**: With `threshold_days = 30`, a certificate expiring on Feb 15 will be renewed starting on Jan 16.
 
@@ -813,7 +706,7 @@ EstError::operational("Certificate store access denied")
 EstError::operational("Enrollment pending, manual approval required")
 ```
 - EST server deferred enrollment decision
-- Service will retry based on `Retry-After` header
+- The next check sends a new request with a new key, so an approval by hand has no effect
 - Manual approval may be required on server side
 
 ### Example Service Configuration
@@ -821,44 +714,37 @@ EstError::operational("Enrollment pending, manual approval required")
 Complete example for auto-enrollment service:
 
 ```toml
-[est]
-server = "https://est.example.mil/.well-known/est"
-username = "${COMPUTERNAME}$"
-password = "env:EST_PASSWORD"
+[server]
+url = "https://est.example.mil"
+
+[trust]
+mode = "explicit"
+ca_bundle_path = "C:\\ProgramData\\Department of War\\EST\\ca-bundle.pem"
+
+[authentication]
+method = "http_basic"
+username = "enrollment-user"
+password_source = "credential_manager:est-enrollment"
 
 [certificate]
 common_name = "${COMPUTERNAME}.${USERDNSDOMAIN}"
-organization = "Department of War"
-organizational_unit = "IT Services"
-country = "US"
 
-[[certificate.san_dns]]
-value = "${COMPUTERNAME}.${USERDNSDOMAIN}"
+[certificate.san]
+dns = ["${COMPUTERNAME}.${USERDNSDOMAIN}", "${COMPUTERNAME}"]
 
-[[certificate.san_dns]]
-value = "${COMPUTERNAME}"
+[certificate.key]
+algorithm = "ecdsa-p384"
 
-[certificate.key_usage]
-digital_signature = true
-key_encipherment = true
-
-[certificate.extended_key_usage]
-client_auth = true
-server_auth = true
-
-[key]
-algorithm = "RSA"
-rsa_bits = 2048
-
-[storage]
-store = "LocalMachine\\My"
-friendly_name = "EST Auto-Enrolled Certificate"
-key_path = "C:\\ProgramData\\Department of War\\EST\\keys\\machine.pem"
-archive_old = true
+[certificate.extensions]
+key_usage = ["digital_signature"]
+extended_key_usage = ["client_auth", "server_auth"]
 
 [renewal]
 threshold_days = 30
-check_interval_secs = 3600
+
+[storage]
+windows_store = "LocalMachine\\My"
+friendly_name = "EST Auto-Enrolled Certificate"
 ```
 
 ### Running the Service
@@ -871,33 +757,28 @@ est-autoenroll-service --console --config C:\ProgramData\Department of War\EST\c
 **Service Mode (production):**
 ```powershell
 # Install service
-sc.exe create EST-AutoEnroll binPath= "C:\Program Files\EST\est-autoenroll-service.exe"
+sc.exe create ESTAutoEnroll binPath= "C:\Program Files\EST\est-autoenroll-service.exe"
 
 # Start service
-sc.exe start EST-AutoEnroll
+sc.exe start ESTAutoEnroll
 ```
 
 **Logging:**
 - Console mode: Logs to stdout with colored output
-- Service mode: Logs to Windows Event Log (when implemented)
-- All modes: Optional file logging via configuration
+- Service mode: Logs to the Windows Event Log and to stderr
 
 ### Current Limitations
 
-1. **Private Key Association**: CNG integration not yet implemented (TODO #5)
-   - **Impact**: Private keys saved to disk instead of Windows key containers
-   - **Workaround**: Use `storage.key_path` to specify secure file location
-   - **Future**: Will use Windows CNG to associate key with certificate
+1. **Settings**: some settings are refused, because the service does not carry them out. See
+   [Settings That Are Refused](config-reference.md#settings-that-are-refused).
 
-2. **Certificate Archival**: Archival marking not yet implemented
-   - **Impact**: `storage.archive_old` logs intent but doesn't mark old cert
-   - **Workaround**: Old certificate is replaced by new one (standard behavior)
-   - **Future**: Will set certificate store metadata for archived certs
+2. **Pending requests**: if the CA approves requests by hand, the service does not get the
+   certificate. Each check sends a new request with a new key.
 
-3. **Windows Event Log**: Integration not yet implemented (TODO #11.4)
-   - **Impact**: Service events not visible in Windows Event Viewer
-   - **Workaround**: Use file logging or console mode
-   - **Future**: Will write structured events to Windows Event Log
+3. **Short certificates**: if a new certificate is valid for less than `renewal.threshold_days`, the
+   service logs a warning and requests another one every hour. Reduce `threshold_days`.
+
+4. **Old certificates**: the service leaves the old certificate in the store after a renewal.
 
 ### Implementation Status
 
@@ -906,14 +787,12 @@ sc.exe start EST-AutoEnroll
 - Full renewal workflow with re-enrollment support
 - CSR building with all configuration options
 - Certificate import to Windows Certificate Store
-- Private key disk storage (temporary workaround)
-- Error handling and retry logic
+- Private keys in Windows CNG key containers
+- Windows Event Log
 - Configuration file support
 
 ⏳ **Planned (Future Phases):**
-- Windows CNG key container integration (Phase 11.2 / TODO #5)
 - Certificate archival implementation (Phase 11.2)
-- Windows Event Log integration (Phase 11.4)
 - Windows Service installation/management (Phase 11.3)
 - Retry with exponential backoff (Phase 11.3)
 
@@ -953,16 +832,14 @@ sc.exe start EST-AutoEnroll
 ### Network Security
 
 1. **Always use HTTPS** (RFC 7030 requirement)
-2. Enable TLS channel binding if server supports it
-3. Consider network segmentation (EST server on management VLAN)
-4. Use firewall rules to restrict EST client network access
+2. Consider network segmentation (EST server on management VLAN)
+3. Use firewall rules to restrict EST client network access
 
 ### Key Protection
 
 **Minimum Requirements:**
 
-- Use `non_exportable = true` for Windows CNG keys
-- Use `provider = "tpm"` for highest security
+- Set `storage.cng_provider = "Microsoft Platform Crypto Provider"` to keep keys in the TPM
 - Never log or display private keys
 - Rotate keys on renewal (default behavior)
 
@@ -977,14 +854,14 @@ sc.exe start EST-AutoEnroll
 
 ### Configuration Validation
 
-Run the enrollment client with `--validate-config` to check for errors:
+Run the enrollment client with `config validate` to check for errors:
 
 ```powershell
 # Windows
-est-enroll.exe --validate-config
+est-enroll.exe config validate
 
 # Linux
-est-enroll --validate-config
+est-enroll config validate
 ```
 
 **Common Validation Errors:**
@@ -996,11 +873,10 @@ est-enroll --validate-config
 
 ### Variable Expansion Issues
 
-Enable debug logging to see expanded values:
+Run the service in a console, where it logs at the level `debug`:
 
-```toml
-[logging]
-level = "debug"
+```powershell
+est-autoenroll-service --console --config <file>
 ```
 
 Look for log entries like:
@@ -1108,7 +984,7 @@ Expanded common_name: DESKTOP-ABC123.corp.contoso.com
 **Error: "Server returned 202 Accepted"**
 
 - Enrollment is pending manual approval on server
-- Check `Retry-After` header for when to retry
+- The service does not support this: let the CA issue without an approval by hand
 - Contact EST server administrator
 
 **Error: "Certificate parsing failed"**
@@ -1142,7 +1018,7 @@ Expanded common_name: DESKTOP-ABC123.corp.contoso.com
 
    ```powershell
    # Windows
-   Get-Service EST-Enrollment
+   Get-Service ESTAutoEnroll
 
    # Linux
    systemctl status est-enrollment
@@ -1152,16 +1028,14 @@ Expanded common_name: DESKTOP-ABC123.corp.contoso.com
 
 **Renewal Fails with 401:**
 
-- Re-enrollment requires client certificate authentication
-- Ensure `authentication.method = "auto"` or `"client_cert"`
-- Verify current certificate is in correct location for client auth
+- The service sends the credentials of `[authentication]` for a renewal too
+- Check that the password, or the certificate in `cert_path`, is still valid
+- Check that the EST server accepts this method for re-enrollment
 
 ### Performance Issues
 
 **High CPU/Memory Usage:**
 
-- Increase `renewal.check_interval_hours` (reduce check frequency)
-- Use `logging.level = "warn"` instead of "debug" or "info"
 - Check for certificate store corruption (Windows)
 
 **Slow Enrollment:**
@@ -1174,10 +1048,8 @@ Expanded common_name: DESKTOP-ABC123.corp.contoso.com
 
 **Enable Debug Logging:**
 
-```toml
-[logging]
-level = "debug"
-path = "C:\\ProgramData\\Department of War\\EST\\logs\\debug.log"
+```powershell
+est-autoenroll-service --console --config <file>
 ```
 
 **Key Log Events:**
@@ -1189,12 +1061,6 @@ path = "C:\\ProgramData\\Department of War\\EST\\logs\\debug.log"
 - `Enrollment successful` - Successful enrollment
 - `Renewal triggered` - Renewal started
 - `Certificate expires in X days` - Expiration monitoring
-
-**Log Rotation:**
-
-- Default: 10 MB max size, 5 files
-- Configure via `logging.max_size_mb` and `logging.max_files`
-- Old logs are automatically rotated when size limit reached
 
 ## Additional Resources
 

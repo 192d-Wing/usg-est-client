@@ -19,8 +19,8 @@
         "url": {
           "type": "string",
           "format": "uri",
-          "pattern": "^https://",
-          "description": "EST server URL (must be HTTPS)",
+          "pattern": "^(https://|\\$\\{)",
+          "description": "EST server URL (must be HTTPS after variable expansion). Supports ${VAR} and ${VAR:default}",
           "examples": [
             "https://est.example.com"
           ]
@@ -39,13 +39,9 @@
           "maximum": 3600,
           "default": 60,
           "description": "Request timeout in seconds"
-        },
-        "channel_binding": {
-          "type": "boolean",
-          "default": false,
-          "description": "Enable TLS channel binding per RFC 7030 Section 3.5"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "trust": {
       "type": "object",
@@ -82,7 +78,8 @@
             "sha256:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89"
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "authentication": {
       "type": "object",
@@ -96,12 +93,11 @@
           "enum": [
             "none",
             "http_basic",
-            "client_cert",
-            "auto"
+            "client_cert"
           ],
-          "default": "auto",
+          "default": "none",
           "description": "Authentication method",
-          "markdownDescription": "- `none`: No authentication\n- `http_basic`: HTTP Basic authentication\n- `client_cert`: TLS client certificate\n- `auto`: Try client_cert, fallback to http_basic"
+          "markdownDescription": "- `none`: No authentication\n- `http_basic`: HTTP Basic authentication\n- `client_cert`: TLS client certificate from PEM files"
         },
         "username": {
           "type": "string",
@@ -121,22 +117,6 @@
             "credential_manager"
           ]
         },
-        "cert_store": {
-          "type": "string",
-          "description": "Windows certificate store location (Windows only)",
-          "examples": [
-            "LocalMachine\\My",
-            "CurrentUser\\My"
-          ]
-        },
-        "cert_thumbprint": {
-          "type": "string",
-          "description": "Certificate thumbprint for client cert auth, or 'auto' for automatic selection",
-          "examples": [
-            "auto",
-            "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01"
-          ]
-        },
         "cert_path": {
           "type": "string",
           "description": "Path to client certificate file (PEM format)",
@@ -151,7 +131,8 @@
             "/etc/est/client.key"
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "certificate": {
       "type": "object",
@@ -247,12 +228,32 @@
                 ]
               ]
             },
-            "include_ip": {
-              "type": "boolean",
-              "default": false,
-              "description": "Automatically detect and include local IP addresses"
+            "email": {
+              "type": "array",
+              "description": "Email addresses",
+              "items": {
+                "type": "string"
+              },
+              "examples": [
+                [
+                  "admin@example.com"
+                ]
+              ]
+            },
+            "uri": {
+              "type": "array",
+              "description": "URIs",
+              "items": {
+                "type": "string"
+              },
+              "examples": [
+                [
+                  "https://example.com/device/1"
+                ]
+              ]
             }
-          }
+          },
+          "additionalProperties": false
         },
         "key": {
           "type": "object",
@@ -274,25 +275,21 @@
               "type": "string",
               "enum": [
                 "software",
-                "cng",
-                "tpm",
-                "pkcs11"
+                "cng"
               ],
               "default": "software",
-              "description": "Key storage provider",
-              "markdownDescription": "- `software`: In-memory or file-based\n- `cng`: Windows Cryptography Next Generation\n- `tpm`: Trusted Platform Module\n- `pkcs11`: PKCS#11 HSM"
+              "description": "Key storage of the Windows service. Both values mean Windows CNG: storage.cng_provider selects the provider"
             },
             "non_exportable": {
               "type": "boolean",
               "default": true,
-              "description": "Mark private key as non-exportable (Windows CNG/TPM)"
-            },
-            "attestation": {
-              "type": "boolean",
-              "default": false,
-              "description": "Enable TPM key attestation"
+              "description": "The Windows service never makes exportable keys",
+              "enum": [
+                true
+              ]
             }
-          }
+          },
+          "additionalProperties": false
         },
         "extensions": {
           "type": "object",
@@ -305,14 +302,8 @@
                 "type": "string",
                 "enum": [
                   "digital_signature",
-                  "non_repudiation",
                   "key_encipherment",
-                  "data_encipherment",
-                  "key_agreement",
-                  "key_cert_sign",
-                  "crl_sign",
-                  "encipher_only",
-                  "decipher_only"
+                  "key_agreement"
                 ]
               },
               "examples": [
@@ -329,12 +320,7 @@
                 "type": "string",
                 "enum": [
                   "server_auth",
-                  "client_auth",
-                  "code_signing",
-                  "email_protection",
-                  "time_stamping",
-                  "ocsp_signing",
-                  "smart_card_logon"
+                  "client_auth"
                 ]
               },
               "examples": [
@@ -347,9 +333,11 @@
                 ]
               ]
             }
-          }
+          },
+          "additionalProperties": false
         }
-      }
+      },
+      "additionalProperties": false
     },
     "renewal": {
       "type": "object",
@@ -369,26 +357,14 @@
         },
         "check_interval_hours": {
           "type": "integer",
-          "minimum": 1,
-          "maximum": 168,
-          "default": 6,
-          "description": "Hours between certificate expiration checks"
-        },
-        "max_retries": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 100,
-          "default": 5,
-          "description": "Maximum renewal retry attempts"
-        },
-        "retry_delay_minutes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 1440,
-          "default": 30,
-          "description": "Minutes between retry attempts (base for exponential backoff)"
+          "enum": [
+            1
+          ],
+          "default": 1,
+          "description": "Hours between certificate expiration checks. The Windows service checks every hour"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "storage": {
       "type": "object",
@@ -409,35 +385,17 @@
             "EST Machine Certificate"
           ]
         },
-        "cert_path": {
+        "cng_provider": {
           "type": "string",
-          "description": "Path to store certificate file (PEM format)",
+          "default": "Microsoft Software Key Storage Provider",
+          "description": "CNG key storage provider of the Windows service",
           "examples": [
-            "/etc/est/machine.pem",
-            "C:\\ProgramData\\Department of War\\EST\\machine.pem"
+            "Microsoft Software Key Storage Provider",
+            "Microsoft Platform Crypto Provider"
           ]
-        },
-        "key_path": {
-          "type": "string",
-          "description": "Path to store private key file (PEM format)",
-          "examples": [
-            "/etc/est/machine.key",
-            "C:\\ProgramData\\Department of War\\EST\\machine.key"
-          ]
-        },
-        "chain_path": {
-          "type": "string",
-          "description": "Path to store certificate chain (PEM format)",
-          "examples": [
-            "/etc/est/chain.pem"
-          ]
-        },
-        "archive_old": {
-          "type": "boolean",
-          "default": false,
-          "description": "Archive old certificates instead of deleting"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "logging": {
       "type": "object",
@@ -446,47 +404,21 @@
         "level": {
           "type": "string",
           "enum": [
-            "debug",
-            "info",
-            "warn",
-            "error"
+            "info"
           ],
           "default": "info",
-          "description": "Log level"
-        },
-        "path": {
-          "type": "string",
-          "description": "Log file path",
-          "examples": [
-            "/var/log/est/est-enroll.log",
-            "C:\\ProgramData\\Department of War\\EST\\Logs\\est-enroll.log"
-          ]
+          "description": "Log level. It cannot be changed"
         },
         "windows_event_log": {
           "type": "boolean",
-          "default": false,
-          "description": "Enable Windows Event Log integration (Windows only)"
-        },
-        "json_format": {
-          "type": "boolean",
-          "default": false,
-          "description": "Enable JSON formatted logging"
-        },
-        "max_size_mb": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 1024,
-          "default": 10,
-          "description": "Maximum log file size in MB"
-        },
-        "max_files": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 100,
-          "default": 5,
-          "description": "Maximum number of rotated log files"
+          "default": true,
+          "description": "The Windows service always writes to the Windows Event Log",
+          "enum": [
+            true
+          ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "service": {
       "type": "object",
@@ -495,47 +427,14 @@
         "start_type": {
           "type": "string",
           "enum": [
-            "automatic",
-            "delayed",
-            "manual",
-            "disabled"
+            "automatic"
           ],
           "default": "automatic",
-          "description": "Windows Service start type"
-        },
-        "run_as": {
-          "type": "string",
-          "default": "LocalSystem",
-          "description": "Service account",
-          "examples": [
-            "LocalSystem",
-            "NetworkService",
-            "DOMAIN\\ServiceAccount"
-          ]
-        },
-        "dependencies": {
-          "type": "array",
-          "description": "Service dependencies",
-          "items": {
-            "type": "string"
-          },
-          "examples": [
-            [
-              "Tcpip",
-              "Dnscache"
-            ]
-          ]
-        },
-        "health_check_port": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65535,
-          "description": "HTTP health check port (optional)",
-          "examples": [
-            8080
-          ]
+          "description": "Set another start type when you install the service"
         }
-      }
+      },
+      "additionalProperties": false
     }
-  }
+  },
+  "additionalProperties": false
 }

@@ -19,6 +19,10 @@
 //! the CA certificate is not known in advance. Per RFC 7030 Section 4.1.1,
 //! the client can fetch CA certificates without prior trust and then
 //! verify them out-of-band (e.g., by comparing fingerprints).
+//!
+//! [`BootstrapClient`] only fetches the certificates. An [`EstClient`](crate::EstClient) with
+//! [`TrustAnchors::Bootstrap`](crate::TrustAnchors::Bootstrap) also verifies them and then
+//! uses the accepted ones.
 
 use reqwest::redirect::{Action, Attempt, Policy};
 use std::time::Duration;
@@ -26,17 +30,16 @@ use url::Url;
 use x509_cert::Certificate;
 
 use crate::error::{EstError, Result};
-use crate::tls::{hardened_client_builder, read_body};
+use crate::tls::{MAX_REDIRECTS, hardened_client_builder, read_body, require_https};
 use crate::types::{CaCertificates, operations, parse_certs_only};
+
+pub(crate) mod trust;
 
 /// Time for the whole request, the same as the default of `EstClientConfig`.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Largest response body that is read, in bytes. The server is not verified.
 const MAX_BODY_SIZE: usize = 1024 * 1024;
-
-/// Redirects of one request, as many as reqwest allows by default.
-const MAX_REDIRECTS: usize = 10;
 
 /// Bootstrap client for initial CA certificate discovery.
 ///
@@ -81,13 +84,10 @@ pub struct BootstrapClient {
 impl BootstrapClient {
     /// Create a new bootstrap client.
     ///
-    /// Use an `https` URL. One with the scheme `http` is accepted, but then the connection
-    /// has no TLS at all.
-    ///
     /// # Errors
     ///
-    /// Returns an error if `server_url` is no URL, or has a user name or password: the
-    /// server is not verified, so it must not receive them.
+    /// Returns an error if `server_url` is no URL, if its scheme is not `https`, or if it has
+    /// a user name or password: the server is not verified, so it must not receive them.
     pub fn new(server_url: impl AsRef<str>) -> Result<Self> {
         let url = parse_server_url(server_url.as_ref())?;
         Ok(Self {
@@ -120,11 +120,11 @@ impl BootstrapClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the server of an `https` URL does not support TLS 1.3 or redirects
-    /// to `http`, if the server does not finish its response within 30 seconds, redirects
-    /// more than 10 times, sends more than 1 MiB, or answers with an error, or if its
-    /// response holds no valid list of certificates. With the `fips` feature, also if
-    /// the TLS provider of this process is not in FIPS mode.
+    /// Returns an error if the server does not support TLS 1.3, redirects to a scheme other
+    /// than `https` or more than 10 times, does not finish its response within 30 seconds,
+    /// sends more than 1 MiB, or answers with an error, or if its response holds no valid
+    /// list of certificates. With the `fips` feature, also if the TLS provider of this
+    /// process is not in FIPS mode.
     pub async fn fetch_ca_certs(&self) -> Result<(CaCertificates, Vec<[u8; 32]>)> {
         self.fetch_within(TIMEOUT).await
     }
@@ -136,15 +136,7 @@ impl BootstrapClient {
             url
         );
 
-        // Build client with TLS verification disabled
-        let client = hardened_client_builder()?
-            .timeout(timeout)
-            .redirect(Policy::custom(check_redirect))
-            .danger_accept_invalid_certs(true)
-            .build()
-            .map_err(|e| EstError::tls(format!("Failed to build bootstrap client: {}", e)))?;
-
-        let response = client.get(url).send().await?;
+        let response = request_unverified(url, timeout, Policy::custom(check_redirect)).await?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -266,29 +258,50 @@ impl BootstrapClient {
     }
 }
 
-/// Parse the URL of the server. The error shows nothing of a URL with a password.
+/// Send a GET request to a server that is not verified. The client is new, so nothing of the
+/// configuration goes along: no credentials, no client certificate and no headers. Its
+/// connections and TLS sessions are not used again.
+async fn request_unverified(
+    url: Url,
+    timeout: Duration,
+    redirects: Policy,
+) -> Result<reqwest::Response> {
+    // Build client with TLS verification disabled
+    let client = hardened_client_builder()?
+        .timeout(timeout)
+        .redirect(redirects)
+        .danger_accept_invalid_certs(true)
+        .build()
+        .map_err(|e| EstError::tls(format!("Failed to build bootstrap client: {}", e)))?;
+
+    Ok(client.get(url).send().await?)
+}
+
+/// Parse and check the URL of the server.
 fn parse_server_url(text: &str) -> Result<Url> {
     let url = Url::parse(text)?;
+    check_server_url(&url)?;
+    Ok(url)
+}
+
+/// Accept an `https` URL without a user name or password. The errors show nothing of the URL.
+fn check_server_url(url: &Url) -> Result<()> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(EstError::config(
             "The bootstrap server URL has a user name or password, but the server is not verified",
         ));
     }
-    Ok(url)
+    require_https(url)
 }
 
-/// Follow a redirect, but not from TLS to a connection without it.
+/// Follow a redirect to another `https` URL.
 fn check_redirect(attempt: Attempt<'_>) -> Action {
     // `previous` starts with the first URL, which was no redirect.
     if attempt.previous().len() > MAX_REDIRECTS {
         return attempt.error(format!("more than {MAX_REDIRECTS} redirects"));
     }
-    let from_https = attempt
-        .previous()
-        .last()
-        .is_some_and(|url| url.scheme() == "https");
-    if from_https && attempt.url().scheme() != "https" {
-        return attempt.error("redirect from https to another scheme");
+    if attempt.url().scheme() != "https" {
+        return attempt.error("redirect to a scheme other than https");
     }
     attempt.follow()
 }
@@ -311,6 +324,8 @@ pub fn verify_all_fingerprints(certs: &CaCertificates, expected: &[[u8; 32]]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // NOTE: Test code uses unwrap() deliberately - test fixtures are known valid
     // and panics in tests provide clear failure messages. See ERROR-HANDLING-PATTERNS.md
@@ -344,21 +359,30 @@ mod tests {
         assert!(result.is_err());
     }
 
-    const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 5\r\n\r\nreply";
+    const NOT_FOUND: &str =
+        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 5\r\n\r\nreply";
 
-    /// Serve this response on one HTTPS connection with this TLS version. The certificate is
+    /// Serve this response on each HTTPS connection with this TLS version. The certificate is
     /// for another host and from an unknown CA, which bootstrap mode accepts.
     fn https_server(
         version: &'static rustls::SupportedProtocolVersion,
         response: impl Into<String>,
     ) -> String {
+        counting_server(version, response).0
+    }
+
+    /// The same, with the number of requests.
+    fn counting_server(
+        version: &'static rustls::SupportedProtocolVersion,
+        response: impl Into<String>,
+    ) -> (String, Arc<AtomicUsize>) {
         let response = response.into();
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         use std::io::{Read, Write};
 
         let cert = include_bytes!("../tests/fixtures/certs/server.pem");
         let key = include_bytes!("../tests/fixtures/certs/server-key.pem");
-        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[version])
             .unwrap()
@@ -368,20 +392,25 @@ mod tests {
                 PrivateKeyDer::from_pem_slice(key).unwrap(),
             )
             .unwrap();
+        let config = Arc::new(config);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("https://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
         std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let connection = rustls::ServerConnection::new(config.into()).unwrap();
-            let mut tls = rustls::StreamOwned::new(connection, stream);
-            // Fails if the client refuses the handshake.
-            if tls.read(&mut [0u8; 1024]).is_ok() {
-                let _ = tls.write_all(response.as_bytes());
-                let _ = tls.flush();
-                let _ = tls.read(&mut [0u8; 1]);
+            for stream in listener.incoming() {
+                let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(connection, stream.unwrap());
+                // Fails if the client refuses the handshake.
+                if tls.read(&mut [0u8; 1024]).is_ok() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = tls.write_all(response.as_bytes());
+                    let _ = tls.flush();
+                    let _ = tls.read(&mut [0u8; 1]);
+                }
             }
         });
-        url
+        (url, requests)
     }
 
     #[tokio::test]
@@ -406,7 +435,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
         let redirect_to = |target: &str| {
-            let head = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: ";
+            let head = "HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: ";
             https_server(&rustls::version::TLS13, format!("{head}{target}\r\n\r\n"))
         };
         let http = MockServer::start().await;
@@ -420,40 +449,48 @@ mod tests {
             EstError::Http(e) => e.source().map(ToString::to_string),
             _ => None,
         };
-        assert!(cause.is_some_and(|c| c.contains("from https")), "{err:?}");
+        assert!(
+            cause.is_some_and(|c| c.contains("other than https")),
+            "{err:?}"
+        );
         assert!(http.received_requests().await.unwrap().is_empty());
 
-        // From https to https, and from http to http
+        // From https to https on another port
         let https = https_server(&rustls::version::TLS13, NOT_FOUND);
-        let redirect = ResponseTemplate::new(302).insert_header("Location", http.uri());
-        let first = MockServer::start().await;
-        Mock::given(any())
-            .respond_with(redirect)
-            .mount(&first)
-            .await;
-        for url in [redirect_to(&https), first.uri()] {
-            let client = BootstrapClient::new(url).unwrap();
-            let err = client.fetch_ca_certs().await.unwrap_err();
-            assert!(
-                matches!(&err, EstError::ServerError { status: 404, .. }),
-                "{err:?}"
-            );
-        }
+        let client = BootstrapClient::new(redirect_to(&https)).unwrap();
+        let err = client.fetch_ca_certs().await.unwrap_err();
+        assert!(
+            matches!(&err, EstError::ServerError { status: 404, .. }),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
     async fn test_number_of_redirects() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
-
-        let server = MockServer::start().await;
-        Mock::given(any())
-            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/again"))
-            .mount(&server)
-            .await;
-        let client = BootstrapClient::new(server.uri()).unwrap();
+        let (url, requests) = counting_server(
+            &rustls::version::TLS13,
+            "HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\n\
+             Location: /again\r\n\r\n",
+        );
+        let client = BootstrapClient::new(url).unwrap();
         assert!(client.fetch_ca_certs().await.is_err());
-        let requests = server.received_requests().await.unwrap().len();
-        assert_eq!(requests, MAX_REDIRECTS + 1);
+        assert_eq!(requests.load(Ordering::SeqCst), MAX_REDIRECTS + 1);
+    }
+
+    /// No client is made, so there is no request.
+    #[test]
+    fn test_other_schemes_are_refused() {
+        for scheme in ["http", "HTTP", "ftp", "ws", "file"] {
+            let url = format!("{scheme}://est.example.com/");
+            for client in [
+                BootstrapClient::new(&url),
+                BootstrapClient::with_ca_label(&url, "label"),
+            ] {
+                let err = client.unwrap_err();
+                assert!(matches!(&err, EstError::Config(_)), "{err:?}");
+                assert!(!err.to_string().contains("example"), "{err}");
+            }
+        }
     }
 
     /// No client is made, so there is no request and nothing to log.
@@ -489,19 +526,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_body_limit() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
-
-        for status in [200, 500] {
+        for status in ["200 OK", "500 Internal Server Error"] {
             for (size, too_large) in [(MAX_BODY_SIZE, false), (MAX_BODY_SIZE + 1, true)] {
-                let server = MockServer::start().await;
-                Mock::given(any())
-                    .respond_with(ResponseTemplate::new(status).set_body_bytes(vec![b'x'; size]))
-                    .mount(&server)
-                    .await;
-                let client = BootstrapClient::new(server.uri()).unwrap();
+                let url = https_server(
+                    &rustls::version::TLS13,
+                    format!(
+                        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {size}\r\n\r\n{}",
+                        "x".repeat(size)
+                    ),
+                );
+                let client = BootstrapClient::new(url).unwrap();
                 let err = client.fetch_ca_certs().await.unwrap_err();
                 let server_error = matches!(&err, EstError::ServerError { status: 500, .. });
-                assert_eq!(server_error, status == 500);
+                assert_eq!(server_error, status.starts_with("500"), "{err:?}");
                 assert_eq!(err.to_string().contains("too large"), too_large);
             }
         }
@@ -511,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn test_silent_server_times_out() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("https://{}", listener.local_addr().unwrap());
         let client = BootstrapClient::new(url).unwrap();
         let timeout = std::time::Duration::from_millis(200);
         let err = client.fetch_within(timeout).await.unwrap_err();

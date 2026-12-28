@@ -16,4 +16,9 @@
 //! TLS configuration integration tests
 
 mod bootstrap_test;
+#[cfg(feature = "csr-gen")]
+mod bootstrap_trust_test;
 mod config_test;
+#[cfg(all(feature = "cli", unix))]
+mod est_enroll_test;
+mod est_tls_server;

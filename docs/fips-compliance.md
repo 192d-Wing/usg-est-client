@@ -104,7 +104,7 @@ With the `fips` feature on Linux:
 | Operation | Library |
 | --- | --- |
 | TLS of `EstClient`, `BootstrapClient`, `build_rustls_config()` and CRL downloads (`revocation`). Each returns an error if the TLS provider of the process is not in FIPS mode | AWS-LC FIPS module |
-| Signature check of certificates (`validation`): RSA 2048 to 8192 bits with SHA-256/384/512, ECDSA P-256 with SHA-256, ECDSA P-384 with SHA-384 | AWS-LC FIPS module |
+| Signature check of certificates (`validation`, and DoD chains with `dod-pki`): RSA 2048 to 8192 bits with SHA-256/384/512, ECDSA P-256 with SHA-256, ECDSA P-384 with SHA-384 | AWS-LC FIPS module |
 | Signature check of CRLs (`revocation`): RSA 2048 to 8192 bits and ECDSA P-256 or P-384, each with SHA-256/384/512 | AWS-LC FIPS module |
 | Signature check of ECDSA CSRs: P-256 or P-384 with SHA-256/384/512 | AWS-LC FIPS module |
 | Keys and signatures of `AwsLcKeyProvider` | AWS-LC FIPS module |
@@ -118,6 +118,11 @@ With the `fips` feature on Linux:
 
 If a key has to be generated and used inside the module, use `AwsLcKeyProvider`
 with `HsmCsrBuilder`, not `CsrBuilder`.
+
+**DoD certificate chains.** The feature `dod-pki` does not enable `fips`; the feature `dod`
+enables both. Without `fips`, **on Windows too**, RustCrypto verifies the signatures of a DoD
+chain (`DodChainValidator`), outside any FIPS module. The Windows FIPS policy does not change
+this.
 
 ### CMVP certificates
 
@@ -172,7 +177,7 @@ Enable the `fips` feature in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-usg-est-client = { version = "2.2", features = ["fips"] }
+usg-est-client = { version = "3.0", features = ["fips"] }
 ```
 
 Or build with the feature flag:

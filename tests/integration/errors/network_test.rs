@@ -199,15 +199,20 @@ async fn test_slow_server_response() {
 
 #[tokio::test]
 async fn test_invalid_url_scheme() {
-    // Test that non-HTTPS URLs are rejected or handled properly
+    // An HTTP URL is only for the insecure test mode, so the configuration can hold one
+    let builder = || {
+        EstClientConfig::builder()
+            .server_url("http://test.example.com")
+            .expect("URL parsing succeeds")
+    };
+    let config = builder().build().expect("HTTP URLs are technically valid");
 
-    // HTTP (not HTTPS) - some implementations may allow for testing
-    let config = EstClientConfig::builder()
-        .server_url("http://test.example.com")
-        .expect("URL parsing succeeds");
+    // But a client that verifies its server requires HTTPS
+    let err = EstClient::new(config).await.unwrap_err();
+    assert!(err.to_string().contains("https"), "{err}");
 
-    // Config should build, but in production HTTPS is required
-    assert!(config.build().is_ok(), "HTTP URLs are technically valid");
+    let config = builder().trust_any_insecure().build().unwrap();
+    assert!(EstClient::new(config).await.is_ok());
 }
 
 #[tokio::test]

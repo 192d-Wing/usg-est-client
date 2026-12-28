@@ -224,8 +224,6 @@ dns = ["${COMPUTERNAME}.${USERDNSDOMAIN}", "${COMPUTERNAME}"]
 
 [certificate.key]
 algorithm = "ecdsa-p256"
-provider = "cng"
-non_exportable = true
 
 [certificate.extensions]
 key_usage = ["digital_signature", "key_encipherment"]
@@ -238,10 +236,6 @@ threshold_days = 45
 [storage]
 windows_store = "LocalMachine\\My"
 friendly_name = "Machine Certificate (EST)"
-
-[logging]
-level = "info"
-windows_event_log = true
 ```
 
 ## Phase 3: Pilot Deployment
@@ -291,14 +285,14 @@ Copy-Item .\ca-bundle.pem "C:\ProgramData\EST\ca-bundle.pem"
 #### **Step 4: Validate Configuration**
 
 ```powershell
-est-enroll --validate-config
+est-enroll config validate
 ```
 
 #### **Step 5: Test Enrollment**
 
 ```powershell
-# Manual enrollment
-est-enroll --enroll --verbose
+# Manual enrollment by the service, once and with its log. Stop it with Ctrl+C
+est-autoenroll-service --console
 
 # Check certificate
 Get-ChildItem Cert:\LocalMachine\My | Where-Object {$_.FriendlyName -like "*EST*"}
@@ -368,7 +362,7 @@ foreach ($computer in $computers) {
 
     # Trigger enrollment
     Invoke-Command -ComputerName $computer.Name -ScriptBlock {
-        & "C:\Program Files\EST\est-enroll.exe" --enroll
+        Restart-Service ESTAutoEnroll
     }
 }
 ```
@@ -519,21 +513,8 @@ Key Size: 2048
 
 **EST Configuration:**
 
-```toml
-[certificate]
-common_name = "${USERNAME}@${USERDNSDOMAIN}"
-
-[certificate.san]
-email = ["${USERNAME}@${USERDNSDOMAIN}"]
-
-[certificate.key]
-algorithm = "rsa-2048"
-provider = "tpm"  # Or smart card
-
-[certificate.extensions]
-key_usage = ["digital_signature"]
-extended_key_usage = ["smart_card_logon", "client_auth"]
-```
+Not supported. The service cannot request the usage `smart_card_logon` or a UPN, and refuses
+a configuration with this usage. Keep ADCS for these certificates.
 
 ## Authentication Mapping
 
@@ -543,7 +524,7 @@ extended_key_usage = ["smart_card_logon", "client_auth"]
 |-------------|------------|---------------|
 | Kerberos (machine account) | HTTP Basic | `username = "${COMPUTERNAME}$"` |
 | NTLM | HTTP Basic | `username`, `password_source` |
-| Certificate | Client Certificate | `cert_store` or `cert_path` |
+| Certificate | Client Certificate | `cert_path` and `key_path` |
 | Enrollment Agent | Not applicable | Use service account |
 
 ### Machine Account Authentication
@@ -560,19 +541,14 @@ password_source = "credential_manager"  # Or env:EST_PASSWORD
 
 ### Transitioning to Certificate Authentication
 
-After initial enrollment, switch to certificate-based re-enrollment:
+The service uses one method for enrollment and renewal, and does not switch to the enrolled
+certificate. To authenticate with a certificate, give its PEM files:
 
 ```toml
 [authentication]
-method = "auto"  # Tries client_cert first, falls back to http_basic
-
-# Initial enrollment uses HTTP Basic
-username = "${COMPUTERNAME}$"
-password_source = "env:EST_PASSWORD"
-
-# Re-enrollment uses the EST-issued certificate
-cert_store = "LocalMachine\\My"
-cert_thumbprint = "auto"  # Automatically selects matching certificate
+method = "client_cert"
+cert_path = "C:\\ProgramData\\EST\\client.pem"
+key_path = "C:\\ProgramData\\EST\\client.key"
 ```
 
 ## Common Migration Scenarios
@@ -664,15 +640,10 @@ common_name = "${DEVICE_SERIAL}.iot.example.com"
 
 [certificate.key]
 algorithm = "ecdsa-p256"
-provider = "tpm"
 
 [renewal]
 enabled = true
 threshold_days = 14
-check_interval_hours = 24
-
-[logging]
-level = "warn"
 ```
 
 ## Rollback Procedures
@@ -687,8 +658,8 @@ gpupdate /force
 certreq -machine -enroll
 
 # Disable EST service
-Stop-Service EST-Enrollment
-Set-Service EST-Enrollment -StartupType Disabled
+Stop-Service ESTAutoEnroll
+Set-Service ESTAutoEnroll -StartupType Disabled
 ```
 
 ### Group Rollback
@@ -703,8 +674,8 @@ Invoke-GPUpdate -Computer $computers -Force
 # Disable EST on affected machines
 $computers | ForEach-Object {
     Invoke-Command -ComputerName $_ -ScriptBlock {
-        Stop-Service EST-Enrollment -ErrorAction SilentlyContinue
-        Set-Service EST-Enrollment -StartupType Disabled -ErrorAction SilentlyContinue
+        Stop-Service ESTAutoEnroll -ErrorAction SilentlyContinue
+        Set-Service ESTAutoEnroll -StartupType Disabled -ErrorAction SilentlyContinue
     }
 }
 ```
@@ -759,7 +730,7 @@ $report | Where-Object {$_.DaysRemaining -lt 30} | Export-Csv "expiring-certs.cs
 
 ```powershell
 # EST enrollment events
-Get-WinEvent -LogName "Application" -FilterXPath "*[System[Provider[@Name='EST-Enrollment']]]" |
+Get-WinEvent -LogName "Application" -FilterXPath "*[System[Provider[@Name='EST Auto-Enrollment']]]" |
 Select-Object TimeCreated, Id, Message |
 Export-Csv "est-events.csv"
 ```
