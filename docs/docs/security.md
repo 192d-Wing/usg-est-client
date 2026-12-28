@@ -1047,16 +1047,15 @@ let config = RevocationConfig::builder()
 
 #### Example 4: DoD PKI Validation with Revocation
 
+Needs the features `dod-pki` and `revocation`.
+
 ```rust
-use usg_est_client::dod::{DodPkiValidator, DodValidationOptions};
+use usg_est_client::dod::{DodChainValidator, DodPolicyGroup, ValidationOptions};
 use usg_est_client::revocation::{RevocationChecker, RevocationConfig};
 use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Load DoD CA certificates
-    let dod_roots = load_dod_root_certificates()?;
-
     // Configure revocation checking. Only CRLs are read, OCSP is not supported.
     let revocation_config = RevocationConfig::builder()
         .enable_crl(true)
@@ -1066,36 +1065,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let revocation_checker = RevocationChecker::new(revocation_config);
 
-    // Configure DoD validator with revocation checking
-    let options = DodValidationOptions {
-        check_revocation: true,
-        ..Default::default()
-    };
+    // DoD Root CA 3 to 6 are embedded and are the default trust anchors
+    let options = ValidationOptions::builder()
+        .require_policy_group(DodPolicyGroup::MediumNpe)  // A device certificate
+        .check_revocation(true)
+        .fail_on_unknown_revocation(true)  // Otherwise only a warning in the result
+        .build();
 
-    let validator = DodPkiValidator::new(dod_roots, options);
+    let validator = DodChainValidator::with_options(options)?;
 
-    // Load certificate chain to validate
+    // Load the certificate and the issuing CAs. A root among them has no effect.
     let cert = load_certificate("dod_end_entity.pem")?;
     let intermediates = load_intermediate_certificates()?;
 
-    // Validate with revocation checking
+    // An error if any check fails
     let result = validator
         .validate_async(&cert, &intermediates, Some(&revocation_checker))
         .await?;
 
-    if result.valid {
-        println!("DoD certificate validated successfully!");
-        println!("Chain length: {}", result.chain.len());
-    } else {
-        println!("Validation failed");
-        for error in &result.errors {
-            eprintln!("  - {}", error);
-        }
+    println!("Chain of {} certificates ends at {:?}", result.chain.len(), result.root_ca);
+    for warning in &result.warnings {
+        eprintln!("  Warning: {}", warning);
     }
 
     Ok(())
 }
 ```
+
+**What is checked:**
+
+- The signature of every certificate below the trust anchor, and the
+  [path rules](#certificate-path-validation-rfc-5280) of the `validation` feature, which
+  `dod-pki` enables. The chain ends only at a certificate that is identical to a trust anchor.
+- Trust anchors are the embedded DoD Root CAs 3, 4, 5 and 6. Roots that you supply with
+  `trust_anchors_pem()` or `add_trust_anchor()` **replace** them. Every certificate in a PEM
+  bundle becomes a trust anchor, so keep only the roots in it.
+- Policies, only if you require them with `require_policy()`, `require_policy_group()` or
+  `min_assurance_level()`. The names follow the DoD X.509 Certificate Policy, version 11. The
+  levels 0 to 2 are a scale of this library.
+- Revocation, only in `validate_async()` and only if `check_revocation` is set.
+
+**Which policies count:** a policy of the end-entity certificate counts only if every CA
+certificate between it and the trust anchor asserts it too, or asserts anyPolicy and no
+inhibitAnyPolicy extension above forbids that. Policy mapping is not supported: a policy that
+such a CA names in a policy mapping, on either side, does not count. This is stricter than
+RFC 5280, so a certificate that another validator accepts for a policy can be refused here.
+
+**Not checked:** the strength of the key in the end-entity certificate, and whether its key
+usage and extended key usage fit your purpose.
+
+**How long it can take:** `validate_async()` asks for the CRLs of up to 9 certificates (a chain
+has at most 10, and the trust anchor is not checked) and tries up to 8 CRL addresses for each.
+Each download has 10 seconds by default, with name lookup, redirects and body. So the downloads
+can take about 12 minutes in the worst case, if no server answers. `ocsp_timeout` in
+`RevocationConfig` is the limit for one CRL download, in spite of its name, and lowers this
+time in proportion. If it is too short for a large CRL, the status is unknown.
+
+Your application has to call the validator. `EstClient` and the auto-enrollment service do not
+use it, and the configuration file has no setting for it.
 
 #### Example 5: High-Security Hard-Fail Mode
 
@@ -1174,11 +1201,6 @@ fn load_certificate(path: &str) -> Result<x509_cert::Certificate, Box<dyn std::e
 }
 
 fn load_intermediate_certificates() -> Result<Vec<x509_cert::Certificate>, Box<dyn std::error::Error>> {
-    // Implementation details...
-    todo!()
-}
-
-fn load_dod_root_certificates() -> Result<Vec<x509_cert::Certificate>, Box<dyn std::error::Error>> {
     // Implementation details...
     todo!()
 }

@@ -513,12 +513,12 @@ Get-FileHash -Algorithm SHA256 est-enroll-*.exe
 **Implementation Status**: ✅ Satisfied
 **Source Code Locations**:
 - `examples/config/default.toml` - Default secure configuration
-- `examples/config/dod-hardened.toml` - DoD hardened baseline
+- `examples/config/dod-hardened.toml` - DoD hardened configuration for the Windows service. `tests/example_configs_test.rs` loads it
 - `docs/ato/ssp.md` - Configuration baseline documentation
 
 **Implementation Details**:
 - Default configuration follows principle of least functionality
-- DoD hardened profile enforces FIPS mode and strict policies
+- The DoD hardened template enforces nothing: the configuration loader does not accept it yet, and nothing reads its `[dod]` section
 - Configuration templates provided for common deployment scenarios
 - Version control for configuration changes
 

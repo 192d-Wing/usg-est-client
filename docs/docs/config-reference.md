@@ -522,6 +522,14 @@ organization = "${MY_ORG_NAME}"
 username = "${DEVICE_ID}"
 ```
 
+`${NAME:default}` gives a value to use if the variable is not set. The default ends at the
+first `}`:
+
+```toml
+[server]
+url = "${EST_SERVER_URL:https://est.example.com}"
+```
+
 ## Validation Rules
 
 ### URL Validation

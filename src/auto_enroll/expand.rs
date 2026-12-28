@@ -10,7 +10,11 @@ use crate::error::EstError;
 
 /// Expand variables in a string.
 ///
-/// Variables are in the format `${VARIABLE_NAME}`. Supported variables:
+/// Variables are in the format `${VARIABLE_NAME}`, or `${VARIABLE_NAME:default}` with a
+/// value to use if the variable is not set. The default ends at the first `}` and is not
+/// expanded itself. A variable that is set to an empty value counts as set.
+///
+/// Supported variables, besides every environment variable:
 ///
 /// - `${COMPUTERNAME}` - Computer/hostname
 /// - `${USERDNSDOMAIN}` - DNS domain suffix (Windows)
@@ -22,7 +26,7 @@ use crate::error::EstError;
 /// - `${TEMP}` - Temporary directory
 /// - `${HOME}` - Home directory (Unix)
 ///
-/// Unknown variables are left unchanged.
+/// Unknown variables without a default are left unchanged.
 ///
 /// # Examples
 ///
@@ -36,34 +40,40 @@ use crate::error::EstError;
 /// // Multiple variables
 /// let result = expand_variables("${USERNAME}@${COMPUTERNAME}").unwrap();
 /// // Returns something like "john@MYPC"
+///
+/// // Default for a variable that is not set
+/// let result = expand_variables("${NOT_SET_HERE:https://est.example.com}").unwrap();
+/// assert_eq!(result, "https://est.example.com");
 /// ```
 pub fn expand_variables(input: &str) -> Result<String, EstError> {
-    let mut result = input.to_string();
-    let mut start = 0;
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
 
-    // Find all ${...} patterns and replace them
-    while let Some(var_start) = result[start..].find("${") {
-        let absolute_start = start + var_start;
-
-        if let Some(var_end) = result[absolute_start..].find('}') {
-            let absolute_end = absolute_start + var_end;
-            let var_name = &result[absolute_start + 2..absolute_end];
-
-            // Look up the variable value
-            if let Some(value) = get_variable_value(var_name) {
-                // Replace ${VAR} with value
-                result.replace_range(absolute_start..absolute_end + 1, &value);
-                // Continue searching after the replacement
-                start = absolute_start + value.len();
-            } else {
-                // Variable not found, skip past it
-                start = absolute_end + 1;
+    // Find all ${...} patterns and replace them. Every pass makes `rest` shorter.
+    while let Some((before, after)) = rest.split_once("${") {
+        result.push_str(before);
+        let Some((reference, tail)) = after.split_once('}') else {
+            // No closing brace, keep the ${
+            result.push_str("${");
+            rest = after;
+            continue;
+        };
+        let (var_name, default) = match reference.split_once(':') {
+            Some((name, default)) if !name.is_empty() => (name, Some(default)),
+            _ => (reference, None),
+        };
+        match get_variable_value(var_name).or_else(|| default.map(str::to_string)) {
+            Some(value) => result.push_str(&value),
+            // Variable not found, keep the reference
+            None => {
+                result.push_str("${");
+                result.push_str(reference);
+                result.push('}');
             }
-        } else {
-            // No closing brace, skip past ${
-            start = absolute_start + 2;
         }
+        rest = tail;
     }
+    result.push_str(rest);
 
     Ok(result)
 }
@@ -229,6 +239,42 @@ mod tests {
         // Unknown variables are left unchanged
         let result = expand_variables("${DEFINITELY_NOT_SET_XYZ123}").unwrap();
         assert_eq!(result, "${DEFINITELY_NOT_SET_XYZ123}");
+    }
+
+    #[test]
+    fn test_expand_default_if_not_set() {
+        for (input, expected) in [
+            (
+                "${NOT_SET_XYZ123:https://est.example.com:8443/a}",
+                "https://est.example.com:8443/a",
+            ),
+            ("a-${NOT_SET_XYZ123:b}-${NOT_SET_XYZ123:c}", "a-b-c"),
+            ("${NOT_SET_XYZ123:}", ""),
+            // A default is not expanded: it ends at the first closing brace
+            ("${NOT_SET_XYZ123:${TEMP}", "${TEMP"),
+            // No name, or no closing brace: unchanged
+            ("${:default}", "${:default}"),
+            ("${NOT_SET_XYZ123:default", "${NOT_SET_XYZ123:default"),
+        ] {
+            assert_eq!(expand_variables(input).unwrap(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_expand_value_wins_over_default() {
+        // SAFETY: This is a test, no other threads are accessing these variables
+        unsafe {
+            std::env::set_var("TEST_WITH_DEFAULT", "value");
+            std::env::set_var("TEST_EMPTY_WITH_DEFAULT", "");
+        }
+        let result = expand_variables("${TEST_WITH_DEFAULT:default}").unwrap();
+        assert_eq!(result, "value");
+        let result = expand_variables("${TEST_EMPTY_WITH_DEFAULT:default}").unwrap();
+        assert_eq!(result, "");
+        unsafe {
+            std::env::remove_var("TEST_WITH_DEFAULT");
+            std::env::remove_var("TEST_EMPTY_WITH_DEFAULT");
+        }
     }
 
     #[test]

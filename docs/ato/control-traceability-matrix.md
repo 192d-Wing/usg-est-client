@@ -26,7 +26,7 @@ This Control Traceability Matrix maps NIST SP 800-53 Rev 5 security controls to 
 | **AU-2** | Audit Events | ⚠️ Other than Satisfied | `tracing` crate integration<br/>Application logs | Log samples | AU-001 |
 | **AU-3** | Content of Audit Records | ✅ Satisfied | Log format implementation | Audit record schema | N/A |
 | **AU-6** | Audit Review | ⚠️ Other than Satisfied | File-based logs | Current logging config | AU-002 |
-| **AU-8** | Time Stamps | ✅ Satisfied | `src/dod/validation.rs:497-541` (X.509 time)<br/>Windows Time Service | Timestamp validation tests | N/A |
+| **AU-8** | Time Stamps | ✅ Satisfied | `src/validation.rs` (`check_validity_period()`: certificate dates against the system clock)<br/>Windows Time Service | `test_expired_leaf` and `test_expired_intermediate` in `src/dod/validation.rs` | N/A |
 | **AU-9** | Protection of Audit Information | ✅ Satisfied | Windows ACLs on log directory | ACL verification (PowerShell Get-Acl) | N/A |
 | **AU-12** | Audit Generation | ✅ Satisfied | `tracing` crate<br/>`src/auto_enroll/config.rs` (logging config) | Log samples, configuration | N/A |
 | **IA-2** | Identification and Authentication | ✅ Satisfied | `src/client.rs` (HTTP Basic Auth)<br/>`src/tls.rs` (TLS client cert) | Auth testing, enrollment logs | N/A |
@@ -35,14 +35,14 @@ This Control Traceability Matrix maps NIST SP 800-53 Rev 5 security controls to 
 | **SC-8** | Transmission Confidentiality | ✅ Satisfied | `src/tls.rs` (`EstClient`, `BootstrapClient`, `build_rustls_config()` and CRL downloads: TLS 1.3 only)<br/>`src/fips/algorithms.rs` (cipher enforcement) | testssl.sh report (A+ rating) | N/A |
 | **SC-12** | Cryptographic Key Management | ⚠️ Other than Satisfied | `src/csr.rs` (key generation)<br/>`src/hsm/software.rs` (key operations)<br/>File storage (temporary) | Key generation tests | SC-001 |
 | **SC-13** | Cryptographic Protection | ✅ Satisfied | `src/fips/mod.rs` (FIPS mode)<br/>`src/fips/algorithms.rs` (algorithm enforcement) | FIPS compliance tests | N/A |
-| **SC-23** | Session Authenticity | ✅ Satisfied | `src/dod/validation.rs` (cert validation) | Certificate validation tests | N/A |
+| **SC-23** | Session Authenticity | ✅ Satisfied | `src/dod/validation.rs` (`DodChainValidator`: signatures up to an embedded DoD Root CA or a root of the caller; only if the application calls it, `EstClient` does not) | Unit tests in `src/dod/`, for example `test_genuine_issuing_cas_accepted`, `test_foreign_key_leaf_refused`, `test_copy_of_anchor_refused` | N/A |
 | **SC-28** | Protection at Rest | ⚠️ Other than Satisfied | Windows ACLs<br/>File-based key storage (temporary) | ACL verification | SC-002 |
 | **SI-2** | Flaw Remediation | ⚠️ Other than Satisfied | `.github/workflows/security.yml` (cargo audit)<br/>Dependency monitoring | CI/CD pipeline, audit results | SI-001 |
 | **SI-3** | Malicious Code Protection | ✅ Satisfied | Memory-safe language (Rust)<br/>`src/auto_enroll/config.rs` (input validation) | Static analysis (0 findings) | N/A |
 | **SI-7** | Software Integrity | ⚠️ Other than Satisfied | SHA-256 checksums<br/>Config validation: `src/auto_enroll/config.rs:85-136` | Checksum publication | SI-002 |
 | **SI-10** | Information Input Validation | ✅ Satisfied | `src/auto_enroll/config.rs` (config validation)<br/>`src/dod/validation.rs` (cert validation)<br/>`src/client.rs` (network validation)<br/>`src/validation.rs` (names and extensions of certificates)<br/>`src/revocation/fetch.rs` (CRL URLs) | Fuzzing results (0 crashes)<br/>`tests/validation_checks_test.rs`, `tests/validation_limits_test.rs` | N/A |
-| **CM-2** | Baseline Configuration | ✅ Satisfied | `examples/config/default.toml`<br/>`examples/config/dod-hardened.toml` | Configuration templates | N/A |
-| **CM-6** | Configuration Settings | ✅ Satisfied | `src/auto_enroll/config.rs:85-136` (validation)<br/>`examples/config/dod-hardened.toml` | Validation tests | N/A |
+| **CM-2** | Baseline Configuration | ✅ Satisfied | `examples/config/default.toml`<br/>`examples/config/dod-hardened.toml` (its last section lists what it does not configure) | Configuration templates | N/A |
+| **CM-6** | Configuration Settings | ✅ Satisfied | `src/auto_enroll/config.rs:85-136` (validation)<br/>`examples/config/dod-hardened.toml` | Validation tests<br/>`tests/example_configs_test.rs` | N/A |
 | **CM-7** | Least Functionality | ✅ Satisfied | `Cargo.toml` (feature flags)<br/>Build configuration | Feature flag analysis | N/A |
 | **CP-9** | System Backup | 🔵 Inherited | Organizational backup procedures | Backup documentation | N/A |
 | **CP-10** | System Recovery | 🔵 Inherited | Organizational recovery procedures | Recovery testing | N/A |
@@ -78,7 +78,7 @@ This Control Traceability Matrix maps NIST SP 800-53 Rev 5 security controls to 
 | Logging Framework | `tracing` crate | AU-2, AU-12 | Comprehensive audit event logging |
 | Log Format | Application logs | AU-3 | Structured audit record format |
 | Log Protection | Windows ACLs | AU-9 | Log file access control |
-| Time Validation | `src/dod/validation.rs:497-541` | AU-8 | X.509 time parsing and validation |
+| Time Validation | `src/validation.rs` (`check_validity_period()`) | AU-8 | Certificate dates against the system clock |
 
 ### 4.3 Identification and Authentication Implementation
 
@@ -97,7 +97,7 @@ This Control Traceability Matrix maps NIST SP 800-53 Rev 5 security controls to 
 | Key Generation | `src/csr.rs`, `src/hsm/software.rs` | SC-12 | Cryptographic key generation and rotation |
 | FIPS Mode | `src/fips/mod.rs` | SC-13 | FIPS 140-2 compliance |
 | Algorithm Enforcement | `src/fips/algorithms.rs` | SC-8, SC-13 | FIPS-approved algorithm restriction |
-| Certificate Validation | `src/dod/validation.rs` | SC-23 | X.509 chain validation |
+| Certificate Validation | `src/dod/validation.rs` | SC-23 | Chain validation to a DoD Root CA with every signature, if the application calls it. Not part of the TLS connection |
 | Certificate Path Validation | `src/validation.rs`, `src/validation/` | IA-5(2), SC-5, SI-10 | RFC 5280 Section 6 with a fixed amount of work for one validation. Runs only if the application calls it or sets `validation_config` |
 | Revocation Checking | `src/revocation.rs`, `src/revocation/fetch.rs` | IA-5(2), SC-5, SI-10 | CRL checking with limited downloads, if the application calls it. Not part of the TLS connection. OCSP is not supported |
 
@@ -116,7 +116,7 @@ This Control Traceability Matrix maps NIST SP 800-53 Rev 5 security controls to 
 | Module | File | Controls | Description |
 |--------|------|----------|-------------|
 | Default Config | `examples/config/default.toml` | CM-2 | Baseline configuration template |
-| Hardened Config | `examples/config/dod-hardened.toml` | CM-2, CM-6 | DoD hardened configuration |
+| Hardened Config | `examples/config/dod-hardened.toml` | CM-2, CM-6 | DoD profile for the Windows service: HTTPS, CA bundle, RSA 3072 key, renewal. It does not configure FIPS, DoD policy, revocation or logging |
 | Config Validation | `src/auto_enroll/config.rs:85-136` | CM-6 | Mandatory setting enforcement |
 | Feature Flags | `Cargo.toml` | CM-7 | Compile-time feature selection |
 
@@ -155,7 +155,7 @@ All critical security modules, supporting modules, example files, and test files
 | Revocation Check | `examples/check_revocation.rs` | IA-5(2) | APSC-DV-001740 |
 | HSM Enrollment | `examples/hsm_enroll.rs` | SC-12, SC-13, AC-6, IA-5 | APSC-DV-000170, APSC-DV-002340 |
 | PKCS#11 Enrollment | `examples/pkcs11_enroll.rs` | SC-12, SC-13, AC-6, IA-5 | APSC-DV-000170, APSC-DV-002340 |
-| DoD PKI Enrollment | `examples/dod_enroll.rs` | IA-2, IA-5, SC-8, SC-13 | APSC-DV-000160, APSC-DV-000170, APSC-DV-003235 |
+| DoD PKI Enrollment | `examples/dod_enroll.rs` | IA-2, IA-5, SC-8 | APSC-DV-000160, APSC-DV-003235 |
 | Metrics Collection | `examples/metrics.rs` | AU-2, AU-6, SI-4 | APSC-DV-000830 |
 | Channel Binding | `examples/channel_binding_enroll.rs` | IA-2, SC-8, SC-23 | APSC-DV-000160, APSC-DV-002440 |
 | CMC Protocol | `examples/cmc_advanced.rs` | IA-2, SC-8, AU-2 | APSC-DV-000160, APSC-DV-000170 |
@@ -204,7 +204,7 @@ All critical security modules, supporting modules, example files, and test files
 |------|--------------|----------|
 | `src/tls.rs` | 3 | AC-17, SC-8, IA-2 |
 | `src/auto_enroll/config.rs` | 6 | AC-3, AU-12, IA-5, SI-10, CM-6, CM-7 |
-| `src/dod/validation.rs` | 3 | AU-8, SC-23, SI-10 |
+| `src/dod/validation.rs` | 2 | SC-23, SI-10 |
 | `src/csr.rs` | 2 | IA-5, SC-12 |
 | `src/fips/mod.rs` | 1 | SC-13 |
 | `src/fips/algorithms.rs` | 2 | SC-8, SC-13 |
@@ -236,13 +236,13 @@ All critical security modules, supporting modules, example files, and test files
 | AC-3 | `tests/windows/permissions_test.rs` | 5 | 95% |
 | AC-17 | `tests/tls/cipher_tests.rs` | 12 | 100% |
 | AU-3 | `tests/logging/format_tests.rs` | 8 | 100% |
-| AU-8 | `tests/dod/time_validation_tests.rs` | 6 | 100% |
+| AU-8 | `src/dod/validation.rs` (certificate dates) | 2 | Not measured |
 | IA-2 | `tests/integration/auth_tests.rs` | 10 | 90% |
 | IA-5 | `tests/csr/key_generation_tests.rs` | 15 | 100% |
 | SC-8 | `tests/tls/cipher_tests.rs` | 12 | 100% |
 | SC-12 | `tests/csr/key_management_tests.rs` | 10 | 85% |
 | SC-13 | `tests/fips/algorithm_tests.rs` | 20 | 100% |
-| SC-23 | `tests/dod/validation_tests.rs` | 25 | 95% |
+| SC-23 | `src/dod/validation.rs`, `src/dod/roots.rs` (unit tests) | 77 | Not measured |
 | SI-10 | `tests/validation_checks_test.rs`, `tests/validation_limits_test.rs`<br/>`fuzz/fuzz_targets/` | 59<br/>5 fuzz targets | Not measured |
 | CM-6 | `tests/config/validation_tests.rs` | 15 | 100% |
 
@@ -281,6 +281,7 @@ All critical security modules, supporting modules, example files, and test files
 | 2026-01-13 | AU-2 | Enhanced audit logging | Phase 12.3 |
 | 2026-01-18 | All Controls | Added comprehensive NIST/STIG in-code documentation | Week 1-4 Implementation |
 | 2026-12-28 | IA-5(2), SC-5, SI-10 | Path validation checks path length, key usage of CAs, critical extensions, name constraints and policies. CRL downloads limited. OCSP removed. `src/revocation.rs` is no longer listed for SC-23 | Unreleased |
+| 2026-12-28 | SC-23, SI-10 | DoD chain validation reworked: signatures up to the trust anchor, embedded DoD Root CAs 3 to 6, policies of the DoD Certificate Policy v11 | Unreleased |
 
 ### 8.2 Control Assessment History
 

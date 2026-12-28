@@ -426,14 +426,13 @@ The CRL URLs are tried in the order of the certificate. The order cannot be conf
 
 ### Pattern 1: DoD PKI with Revocation
 
+Needs the features `dod-pki` and `revocation`.
+
 ```rust
-use usg_est_client::dod::{DodPkiValidator, DodValidationOptions};
+use usg_est_client::dod::{DodChainValidator, ValidationOptions};
 use usg_est_client::revocation::{RevocationChecker, RevocationConfig};
 
-async fn validate_dod_cert(cert: &Certificate) -> Result<()> {
-    // Load DoD root CAs
-    let dod_roots = load_dod_root_certificates()?;
-
+async fn validate_dod_cert(cert: &Certificate, intermediates: &[Certificate]) -> Result<()> {
     // Configure revocation checking
     let revocation_config = RevocationConfig::builder()
         .enable_crl(true)
@@ -441,29 +440,32 @@ async fn validate_dod_cert(cert: &Certificate) -> Result<()> {
 
     let revocation_checker = RevocationChecker::new(revocation_config);
 
-    // Configure DoD validator
-    let options = DodValidationOptions {
-        check_revocation: true,
-        ..Default::default()
-    };
+    // Configure DoD validator. DoD Root CA 3 to 6 are embedded.
+    let options = ValidationOptions::builder()
+        .check_revocation(true)
+        .fail_on_unknown_revocation(true)  // false: only a warning in the result
+        .build();
 
-    let validator = DodPkiValidator::new(dod_roots, options);
+    let validator = DodChainValidator::with_options(options)?;
 
-    // Validate with revocation
-    let intermediates = load_intermediate_certificates()?;
+    // Validate with revocation. An error if any check fails.
     let result = validator
-        .validate_async(cert, &intermediates, Some(&revocation_checker))
+        .validate_async(cert, intermediates, Some(&revocation_checker))
         .await?;
 
-    if !result.valid {
-        return Err(EstError::CertificateValidation(
-            "Certificate validation failed".into()
-        ));
+    for warning in &result.warnings {
+        warn!("DoD chain validation: {}", warning);
     }
 
     Ok(())
 }
 ```
+
+The checker asks for the CRL of every certificate below the trust anchor. In the worst case, if
+no server answers, the downloads take about 12 minutes with the defaults: 9 certificates, 8 CRL
+addresses each, 10 seconds per download. A lower `ocsp_timeout` shortens each download. What the
+validator checks, and which policies count, is in the
+[security guide](security.md#example-4-dod-pki-validation-with-revocation).
 
 ### Pattern 2: Batch Certificate Validation
 

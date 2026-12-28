@@ -63,7 +63,7 @@ This STIG (Security Technical Implementation Guide) checklist documents complian
 - Example demonstrations:
   - Simple enrollment: [examples/simple_enroll.rs](../../examples/simple_enroll.rs)
   - FIPS enrollment: [examples/fips_enroll.rs](../../examples/fips_enroll.rs)
-  - DoD PKI enrollment: [examples/dod_enroll.rs](../../examples/dod_enroll.rs)
+  - DoD PKI enrollment: [examples/dod_enroll.rs](../../examples/dod_enroll.rs) (its request key is made outside a FIPS module)
 - In-code NIST/STIG documentation: See Control Traceability Matrix §4.7
 
 **Testing:** FIPS mode validation tests pass (100%)
@@ -226,7 +226,7 @@ This STIG (Security Technical Implementation Guide) checklist documents complian
 
 **Implementation:**
 
-- Full certificate chain validation to DoD Root CA
+- Chain validation to an embedded DoD Root CA (3 to 6), or to a root of the caller, with `DodChainValidator` (feature `dod-pki`). The application has to call it
 - CRL checking with `RevocationChecker` (feature `revocation`). The application has to call it: the TLS connection and the enrollment do not check revocation. OCSP is not supported
 - Signature verification for all certificates
 - Validity period checking
@@ -235,7 +235,7 @@ This STIG (Security Technical Implementation Guide) checklist documents complian
 **Evidence:**
 
 - Chain validation with NIST comments: [src/validation.rs](../../src/validation.rs) (IA-2, IA-5(2), SC-5, SC-23, SI-10), with tests in [tests/validation_checks_test.rs](../../tests/validation_checks_test.rs) and [tests/validation_limits_test.rs](../../tests/validation_limits_test.rs)
-- DoD PKI validation: [src/dod/validation.rs](../../src/dod/validation.rs)
+- DoD PKI validation: [src/dod/validation.rs](../../src/dod/validation.rs), with unit tests in the same file (genuine DoD issuing CAs accepted; foreign key, copied root and changed certificate refused)
 - Revocation checking with NIST comments: [src/revocation.rs](../../src/revocation.rs) (IA-5(2), SC-5, SI-10)
 - DoD Root CAs: [src/dod/roots.rs](../../src/dod/roots.rs)
 - Example demonstrations:
@@ -261,7 +261,7 @@ This STIG (Security Technical Implementation Guide) checklist documents complian
 **Implementation:**
 
 - Comprehensive security documentation provided
-- Hardened configuration template available
+- Hardened configuration for the Windows service available. It does not configure FIPS, DoD policy, revocation or logging
 - Installation guide includes security considerations
 - Minimal default configuration
 
@@ -673,7 +673,7 @@ This STIG (Security Technical Implementation Guide) checklist documents complian
 **Implementation:**
 
 - TLS certificates issued by DoD PKI or DoD-approved EST server
-- Full certificate chain validation to DoD Root CA
+- Chain validation to an embedded DoD Root CA (3 to 6), or to a root of the caller, with `DodChainValidator` (feature `dod-pki`). The application has to call it
 - CRL checking with `RevocationChecker`, if the application calls it. OCSP is not supported
 
 **Evidence:**

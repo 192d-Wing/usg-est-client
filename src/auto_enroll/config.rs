@@ -487,8 +487,12 @@ pub struct TrustConfig {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustMode {
-    /// Use system/Mozilla root CA certificates.
+    /// Use the Mozilla root CA certificates.
+    ///
+    /// The name in the file is `webpki`. `web_pki`, the only name that releases before
+    /// 3.0.0 read, still works.
     #[default]
+    #[serde(rename = "webpki", alias = "web_pki")]
     WebPki,
 
     /// Use explicit CA certificates from a file.
@@ -1327,6 +1331,7 @@ common_name = "test.example.com"
     #[test]
     fn test_all_trust_modes() {
         for (mode_str, expected) in [
+            ("webpki", TrustMode::WebPki),
             ("web_pki", TrustMode::WebPki),
             ("explicit", TrustMode::Explicit),
             ("bootstrap", TrustMode::Bootstrap),

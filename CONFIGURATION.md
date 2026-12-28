@@ -59,6 +59,10 @@ url = "${EST_SERVER_URL:https://est.example.com}"
 url = "${EST_SERVER_URL}"
 ```
 
+The default is used only if the variable is not set. It ends at the first `}` and is not
+expanded itself. A variable that is not set and has no default stays in the value as it is.
+For `url` that is an error, because the value must start with `https://`.
+
 ### Example Configuration Files
 
 All TOML configuration files in `examples/config/` now support `EST_SERVER_URL`:
@@ -75,10 +79,9 @@ timeout_seconds = 180
 #### DoD Hardened Configuration
 ```toml
 [server]
-# EST server URL (HTTPS required per STIG APSC-DV-002440)
-# Must be DoD-approved EST server
-# Configure via environment variable EST_SERVER_URL or set directly below
-url = "${EST_SERVER_URL:https://est.example.mil/.well-known/est}"
+# HTTPS is required: another URL is refused. The client adds /.well-known/est itself.
+# Set the environment variable EST_SERVER_URL, or replace the default after the colon.
+url = "${EST_SERVER_URL:https://est.example.mil}"
 ```
 
 ## Deployment Patterns
