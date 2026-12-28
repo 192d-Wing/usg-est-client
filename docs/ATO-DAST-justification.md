@@ -47,12 +47,18 @@ These are exercised dynamically by the libFuzzer harnesses in [`fuzz/`](../fuzz)
 | `fuzz_parse_pem_private_key` | PEM private-key parsing |
 | `fuzz_parse_pkcs7` | PKCS#7 / CMS structure parsing (EST `simpleenroll` response) |
 | `fuzz_validate_csr` | CSR construction/validation |
+| `fuzz_validate_chain` | Certificate path validation: extensions, name constraints and policies of a chain (`validation` feature) |
 
 These run automatically in CI (`.github/workflows/security.yml`, job **`fuzz`**) as a
 bounded regression sweep on every push/PR, and can be run for extended campaigns
 locally with `cargo +nightly fuzz run <target>`. A crash fails the job and the
 reproducer is uploaded as a build artifact. This is the SA-11(8) dynamic-analysis
 control of record for this component.
+
+`fuzz_validate_chain` needs certificates as seeds. The CI job does not make them yet, so there the
+target hardly gets past the decoding of certificates. The comment at the top of
+[`fuzz_validate_chain.rs`](../fuzz/fuzz_targets/fuzz_validate_chain.rs) shows how to make seeds from
+the test certificates for a local run.
 
 ## 4. Complementary dynamic / integration coverage
 

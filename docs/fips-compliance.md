@@ -103,7 +103,7 @@ With the `fips` feature on Linux:
 
 | Operation | Library |
 | --- | --- |
-| TLS of `EstClient` and `build_rustls_config()` | AWS-LC FIPS module |
+| TLS of `EstClient`, `BootstrapClient`, `build_rustls_config()` and CRL downloads (`revocation`). Each returns an error if the TLS provider of the process is not in FIPS mode | AWS-LC FIPS module |
 | Signature check of certificates (`validation`): RSA 2048 to 8192 bits with SHA-256/384/512, ECDSA P-256 with SHA-256, ECDSA P-384 with SHA-384 | AWS-LC FIPS module |
 | Signature check of CRLs (`revocation`): RSA 2048 to 8192 bits and ECDSA P-256 or P-384, each with SHA-256/384/512 | AWS-LC FIPS module |
 | Signature check of ECDSA CSRs: P-256 or P-384 with SHA-256/384/512 | AWS-LC FIPS module |
@@ -114,7 +114,7 @@ With the `fips` feature on Linux:
 | Keys that `CsrBuilder` generates, and the CSRs signed with them | rcgen, outside the module |
 | Keys and signatures of `SoftwareKeyProvider` | RustCrypto and rcgen, outside the module |
 | Audit log encryption | RustCrypto, outside the module |
-| SHA-256 in OCSP requests, and the fingerprints that `est-enroll` prints | RustCrypto, outside the module |
+| SHA-256 of the fingerprints that `est-enroll` prints | RustCrypto, outside the module |
 
 If a key has to be generated and used inside the module, use `AwsLcKeyProvider`
 with `HsmCsrBuilder`, not `CsrBuilder`.

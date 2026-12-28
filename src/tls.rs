@@ -138,9 +138,8 @@ pub fn build_http_client(config: &EstClientConfig) -> Result<reqwest::Client> {
             .map_err(|e| EstError::tls(format!("Failed to build HTTP client: {}", e)));
     }
 
-    let mut builder = reqwest::Client::builder()
-        .timeout(config.timeout)
-        .tls_backend_rustls();
+    // TLS 1.3 minimum
+    let mut builder = hardened_client_builder()?.timeout(config.timeout);
 
     // Configure TLS based on trust anchors
     match &config.trust_anchors {
@@ -196,13 +195,6 @@ pub fn build_http_client(config: &EstClientConfig) -> Result<reqwest::Client> {
         let _ = http_auth; // Acknowledge the field, auth is handled per-request
     }
 
-    // NIST 800-53: SC-8 (Transmission Confidentiality and Integrity)
-    // STIG: APSC-DV-000170 (CAT I) - Cryptographic Protection
-    // RFC 7030: Section 3.3.1 compliance
-    // NIST SP 800-52 Rev 2: TLS 1.3 required for new implementations
-    // Enforce TLS 1.3 minimum (TLS 1.2 and earlier are deprecated)
-    builder = builder.min_tls_version(reqwest::tls::Version::TLS_1_3);
-
     // Add additional headers
     let mut headers = reqwest::header::HeaderMap::new();
     for (name, value) in &config.additional_headers {
@@ -218,6 +210,60 @@ pub fn build_http_client(config: &EstClientConfig) -> Result<reqwest::Client> {
     builder
         .build()
         .map_err(|e| EstError::tls(format!("Failed to build HTTP client: {}", e)))
+}
+
+/// Start a reqwest client that offers TLS 1.3 only. Every client of this crate starts here,
+/// except the one with a `client_cert_resolver`, whose TLS comes from
+/// [`build_rustls_client_config`]. The caller sets the timeout.
+///
+/// # Security Controls
+///
+/// **NIST SP 800-53 Rev 5:**
+/// - SC-8: Transmission Confidentiality and Integrity (TLS 1.3 minimum)
+///
+/// # Errors
+///
+/// With the `fips` feature, returns an error if the process-default rustls provider is not
+/// in FIPS mode.
+pub(crate) fn hardened_client_builder() -> Result<reqwest::ClientBuilder> {
+    // Fail closed: reqwest takes the process-default provider.
+    #[cfg(feature = "fips")]
+    crate::fips_tls::install_fips_provider()?;
+
+    // NIST 800-53: SC-8 (Transmission Confidentiality and Integrity)
+    // STIG: APSC-DV-000170 (CAT I) - Cryptographic Protection
+    // RFC 7030: Section 3.3.1 compliance
+    // NIST SP 800-52 Rev 2: TLS 1.3 required for new implementations
+    // Enforce TLS 1.3 minimum (TLS 1.2 and earlier are deprecated)
+    Ok(reqwest::Client::builder()
+        .tls_backend_rustls()
+        .min_tls_version(reqwest::tls::Version::TLS_1_3))
+}
+
+/// Read a response body of at most `max_size` bytes. `what` names it in the error.
+pub(crate) async fn read_body(
+    mut response: reqwest::Response,
+    max_size: usize,
+    what: &str,
+) -> Result<Vec<u8>> {
+    let too_large = || EstError::protocol(format!("{} too large (max {} bytes)", what, max_size));
+
+    // Content-Length is only a claim: it can refuse a body early, never admit one.
+    if let Some(length) = response.content_length()
+        && usize::try_from(length).map_or(true, |length| length > max_size)
+    {
+        return Err(too_large());
+    }
+
+    // Ends at the end of the body, at `max_size`, or at the timeout of the client.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > max_size.saturating_sub(body.len()) {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Build a reqwest Identity from PEM-encoded certificate and key.
@@ -527,6 +573,32 @@ pub fn generate_channel_binding_challenge() -> [u8; 32] {
     bytes
 }
 
+/// A server that shows what a client offers.
+#[cfg(test)]
+pub(crate) mod test_server {
+    /// RFC 8446 §4.2.1: supported_versions (43), 3 bytes, one version, 0x0304.
+    pub(crate) const ONLY_TLS13: [u8; 7] = [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04];
+
+    /// Call `request` with the port of a server on 127.0.0.1 that hangs up after the
+    /// ClientHello, and return that.
+    pub(crate) async fn client_hello(request: impl AsyncFnOnce(u16)) -> Vec<u8> {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0u8; 5];
+            stream.read_exact(&mut header).unwrap();
+            let mut record = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+            stream.read_exact(&mut record).unwrap();
+            record
+        });
+        request(port).await;
+        server.join().unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,6 +769,52 @@ Ur9b5dTSP0o0tErOk85mFlPR7Lwtmg==
             // RFC 8446 §4.2.1: supported_versions (43), 3 bytes, one version, 0x0304.
             let only_tls13 = [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04];
             assert!(hello.windows(only_tls13.len()).any(|w| w == only_tls13));
+        }
+    }
+    /// The ClientHello of `hardened_client_builder` offers TLS 1.3 and nothing older.
+    #[tokio::test]
+    async fn hardened_client_offers_only_tls13() {
+        use super::test_server::{ONLY_TLS13, client_hello};
+
+        let hello = client_hello(async |port| {
+            let client = hardened_client_builder().unwrap().build().unwrap();
+            let request = client.get(format!("https://127.0.0.1:{port}/"));
+            assert!(request.send().await.is_err());
+        });
+        let hello = hello.await;
+        assert!(hello.windows(ONLY_TLS13.len()).any(|w| w == ONLY_TLS13));
+    }
+
+    /// The same for the client that sends CSRs and credentials, for every kind of trust and
+    /// with a client key in a token.
+    #[tokio::test]
+    async fn build_http_client_offers_only_tls13() {
+        use super::test_server::{ONLY_TLS13, client_hello};
+
+        let ca = include_bytes!("../tests/fixtures/certs/ca.pem").to_vec();
+        let explicit = || TrustAnchors::Explicit(vec![ca.clone()]);
+        for (trust_anchors, resolver) in [
+            (TrustAnchors::WebPki, false),
+            (explicit(), false),
+            (TrustAnchors::InsecureAcceptAny, false),
+            (explicit(), true),
+        ] {
+            let what = format!("{trust_anchors:?} {resolver}");
+            let mut config = config_with(None, None);
+            if resolver {
+                config.client_cert_resolver = Some(Arc::new(StubResolver));
+            }
+            config.trust_anchors = trust_anchors;
+            let hello = client_hello(async |port| {
+                let client = build_http_client(&config).unwrap();
+                let request = client.get(format!("https://127.0.0.1:{port}/"));
+                assert!(request.send().await.is_err());
+            });
+            let hello = hello.await;
+            assert!(
+                hello.windows(ONLY_TLS13.len()).any(|w| w == ONLY_TLS13),
+                "{what}"
+            );
         }
     }
 }

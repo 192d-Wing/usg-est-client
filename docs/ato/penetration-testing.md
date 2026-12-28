@@ -316,7 +316,7 @@ Scan Configuration:
 
 **Certificate Validation (src/dod/validation.rs, src/revocation.rs):**
 - [ ] Full chain validation to DoD Root CA
-- [ ] Revocation checking (OCSP and CRL)
+- [ ] Revocation checking with CRLs, where the application calls it (no OCSP)
 - [ ] Hostname verification
 - [ ] Validity period checking
 - [ ] Signature verification

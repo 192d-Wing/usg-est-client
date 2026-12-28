@@ -211,12 +211,13 @@ The USG EST Client has undergone comprehensive evaluation against NIST SP 800-53
 **STIG**: APSC-DV-003235, APSC-DV-000500
 
 **Key Features**:
-- RFC 5280 Section 6 compliant path validation
-- Signature verification (RSA-PKCS#1, RSA-PSS, ECDSA)
+- Path validation by RFC 5280 Section 6, with the limits in the [security guide](../docs/security.md#validation-limits)
+- Signature verification (RSA-PKCS#1 v1.5, ECDSA P-256/P-384)
 - Expiration checking
-- Basic constraints validation
-- Name constraints (DNS, email, URI)
-- Policy constraints
+- Basic constraints, path length and key usage of CAs
+- Critical extensions that are not processed are refused
+- Name constraints (DNS, email, URI, directory names, IP addresses)
+- Certificate policies and policy constraints
 
 **Lines of Code**: 1,300+
 **Test Coverage**: 95% (25+ test cases)

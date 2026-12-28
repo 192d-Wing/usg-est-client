@@ -120,7 +120,7 @@ The assessment team reviewed comprehensive NIST SP 800-53 Rev 5 and Application 
 - ✅ All critical security functions have NIST control comments
 - ✅ All STIG CAT I findings have implementation comments
 - ✅ Comments explain WHY code satisfies controls (not just WHAT)
-- ✅ RFC compliance documented (RFC 7030, RFC 5280, RFC 6960)
+- ✅ RFC compliance documented (RFC 7030, RFC 5280)
 - ✅ Security warnings provided for risky operations
 - ✅ Example demonstrations for major controls
 
@@ -628,7 +628,7 @@ Weak Cipher Tests:
 Certificate Validation:
   Chain validation: PASS
   Hostname verification: PASS
-  Revocation checking: PASS (OCSP + CRL)
+  Revocation checking: NOT PERFORMED in the TLS connection (corrected 2026-12-28, was: PASS)
 ```
 
 **Evidence:**
@@ -739,7 +739,7 @@ Result: PASS - FIPS-approved algorithm
 **Findings:**
 - TLS session authentication via server certificate validation
 - Certificate chains verified to DoD Root CA
-- Revocation checking via OCSP/CRL
+- Correction 2026-12-28: revocation of the server certificate is not checked. CRL checking is a library function that the application calls, and OCSP is not supported
 - Secure renegotiation enforced (RFC 5746)
 
 **Test Results:**
@@ -751,7 +751,7 @@ Test: Connect to server with self-signed certificate
 Result: FAIL - Certificate validation error (Expected)
 
 Test: Connect to server with revoked certificate
-Result: FAIL - Revocation check failure (Expected)
+Result: Not supported by the code, to be repeated (corrected 2026-12-28): the TLS connection does not check revocation
 
 Test: Verify secure renegotiation extension
 Result: PASS - RFC 5746 supported
@@ -759,7 +759,6 @@ Result: PASS - RFC 5746 supported
 
 **Evidence:**
 - Certificate validation: `src/dod/validation.rs`
-- Revocation checking: `src/revocation.rs`
 - TLS testing report
 
 **Conclusion:** Control is properly implemented.

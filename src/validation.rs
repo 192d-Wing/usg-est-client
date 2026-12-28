@@ -28,28 +28,39 @@
 //!
 //! # Overview
 //!
-//! This module implements RFC 5280 Section 6 certificate path validation algorithm.
-//! All certificate inputs are rigorously validated before use to prevent:
-//! - Malformed certificate attacks (SI-10)
-//! - Certificate chain manipulation (IA-2)
-//! - Name constraint violations (SC-23)
-//! - Invalid signature attacks (IA-2)
+//! This module validates certification paths (RFC 5280 Section 6). It finds the paths itself:
+//! the caller passes the end entity, any number of intermediate CAs in any order, and the
+//! trust anchors. The first path that passes every check is the result.
 //!
 //! ## Validation Steps
 //!
-//! 1. **Chain Building**: Construct certification path from end-entity to trusted root
-//! 2. **Signature Verification**: Verify digital signatures using RSA/ECDSA (FIPS-approved)
-//! 3. **Validity Period**: Check notBefore and notAfter dates
-//! 4. **Basic Constraints**: Validate CA flag and path length constraints
-//! 5. **Name Constraints**: Process permitted/excluded DNS, email, URI subtrees
-//! 6. **Policy Constraints**: Validate certificate policy requirements
+//! 1. **Path Search**: Follow the issuers whose key verifies the signature below, up to a
+//!    configured trust anchor. Several CAs of one name are all tried
+//! 2. **Validity Period**: Check notBefore and notAfter, of the anchor too
+//! 3. **Extensions**: Refuse critical extensions that are not processed, and duplicates
+//! 4. **Basic Constraints and Key Usage**: Check CA flag, path length and keyCertSign
+//! 5. **Name Constraints**: Compare DNS names, email addresses, URIs, directory names and IP
+//!    addresses with the permitted and excluded subtrees of every CA
+//! 6. **Policy Constraints**: If an explicit policy is required, the certificates below the
+//!    anchor must have a valid certificate policy in common
 //!
-//! ## Supported Algorithms (FIPS 140-2 Approved)
+//! ## Not Checked
+//!
+//! - **Revocation**: see the `revocation` module, and validate the path first
+//! - **Name and purpose of the end entity**: whether its subject alternative name is the
+//!   expected one, and whether its key usage and extended key usage fit
+//! - **Policies**: which policies the path is valid for is not returned, and policy
+//!   qualifiers are not shown
+//!
+//! ## Supported Algorithms
 //!
 //! - **RSA**: PKCS#1 v1.5 with SHA-256/384/512. The key must have at least 1024 bits,
 //!   or 2048 bits with the `fips` feature. RSA-PSS is not supported
 //! - **ECDSA**: P-256 and P-384 with SHA-256/384/512. With the `fips` feature only
 //!   P-256 with SHA-256 and P-384 with SHA-384
+//!
+//! With the `fips` feature the AWS-LC FIPS module verifies the signatures, otherwise the
+//! RustCrypto crates do.
 //!
 //! # Example
 //!
@@ -77,47 +88,118 @@
 //! ```
 
 use crate::error::{EstError, Result};
-use const_oid::ObjectIdentifier;
+use crate::name_match::{NameMatch, compare_names};
+use const_oid::{AssociatedOid, ObjectIdentifier};
 use der::Decode;
+use std::fmt::Display;
 use std::time::SystemTime;
 use tracing::{debug, warn};
 use x509_cert::Certificate;
-use x509_cert::ext::pkix::{
-    NameConstraints,
-    constraints::name::{GeneralSubtree, GeneralSubtrees},
-    name::GeneralName,
-};
+use x509_cert::ext::pkix::KeyUsage;
 
-/// OID for Name Constraints extension (2.5.29.30)
-const NAME_CONSTRAINTS_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.30");
+mod critical;
+mod names;
+mod path;
+mod policy;
+mod work;
 
-/// OID for Policy Constraints extension (2.5.29.36)
-const POLICY_CONSTRAINTS_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.36");
+use names::NameState;
+use path::PathSearch;
+use policy::PolicyState;
+use work::Work;
 
-/// OID for Certificate Policies extension (2.5.29.32)
-const CERTIFICATE_POLICIES_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.32");
+/// What the certificates of a path demand of those below them (RFC 5280 §6.1.2).
+struct PathState<'a> {
+    /// CA certificates that may follow, self-issued ones not counted (§6.1.2 (k)).
+    max_path_length: usize,
+    /// `None` if the caller switched off `enforce_policy_constraints`.
+    policy: Option<PolicyState>,
+    /// `None` if the caller switched off `enforce_name_constraints`.
+    names: Option<NameState<'a>>,
+}
 
-/// Accumulated name constraints during chain validation.
-#[derive(Debug, Clone, Default)]
-struct AccumulatedNameConstraints {
-    /// Permitted DNS subtrees
-    permitted_dns: Vec<String>,
-    /// Excluded DNS subtrees
-    excluded_dns: Vec<String>,
-    /// Permitted email subtrees
-    permitted_email: Vec<String>,
-    /// Excluded email subtrees
-    excluded_email: Vec<String>,
-    /// Permitted URI subtrees
-    permitted_uri: Vec<String>,
-    /// Excluded URI subtrees
-    excluded_uri: Vec<String>,
-    /// Permitted directory name subtrees (as DER bytes)
-    permitted_dir_names: Vec<Vec<u8>>,
-    /// Excluded directory name subtrees (as DER bytes)
-    excluded_dir_names: Vec<Vec<u8>>,
-    /// Whether any constraints have been set
-    has_constraints: bool,
+impl<'a> PathState<'a> {
+    /// Start a path of `chain_len` certificates, the anchor included.
+    fn new(config: &ValidationConfig, chain_len: usize, work: &'a mut Work) -> Self {
+        Self {
+            // Above the number of CAs, so that only a pathLenConstraint can use it up
+            max_path_length: chain_len,
+            policy: config
+                .enforce_policy_constraints
+                .then(|| PolicyState::new(chain_len)),
+            names: config
+                .enforce_name_constraints
+                .then(|| NameState::new(work)),
+        }
+    }
+
+    /// Check certificate `i` against the certificates above it. Certificate 0 is the end
+    /// entity.
+    fn check(&mut self, i: usize, cert: &Certificate, errors: &mut Vec<String>) {
+        if let Some(policy) = &mut self.policy
+            && let Err(e) = policy.check(cert, i == 0)
+        {
+            errors.push(format!("Certificate {} policy constraints: {}", i, e));
+        }
+        if let Some(names) = &mut self.names
+            && let Err(e) = names.check(cert, i == 0)
+        {
+            errors.push(format!("Certificate {} name constraints: {}", i, e));
+        }
+    }
+
+    /// Take over what CA certificate `i` demands of the certificates below it, with the
+    /// pathLenConstraint `path_len`.
+    fn descend(
+        &mut self,
+        i: usize,
+        ca: &Certificate,
+        path_len: Option<u8>,
+        errors: &mut Vec<String>,
+    ) {
+        // RFC 5280 §6.1.4 (l): `ca` itself uses up one place, unless it is self-issued.
+        if !is_self_issued(ca) {
+            match self.max_path_length.checked_sub(1) {
+                Some(rest) => self.max_path_length = rest,
+                None => errors.push(format!(
+                    "Certificate {} exceeds the path length constraint of a CA above it",
+                    i
+                )),
+            }
+        }
+        // §6.1.4 (m): a constraint lowers the limit, never raises it.
+        if let Some(path_len) = path_len {
+            self.max_path_length = self.max_path_length.min(usize::from(path_len));
+        }
+
+        if let Some(policy) = &mut self.policy
+            && let Err(e) = policy.descend(ca)
+        {
+            errors.push(format!("Certificate {} policy constraints: {}", i, e));
+        }
+        if let Some(names) = &mut self.names
+            && let Err(e) = names.descend(ca)
+        {
+            errors.push(format!("Certificate {} name constraints: {}", i, e));
+        }
+    }
+}
+
+/// Whether subject and issuer have the same name (RFC 5280 §6.1).
+fn is_self_issued(cert: &Certificate) -> bool {
+    let tbs = cert.tbs_certificate();
+    compare_names(tbs.subject(), tbs.issuer()) == NameMatch::Equal
+}
+
+/// Decode an extension. A malformed one is an error, and so is a second one (RFC 5280 §4.2).
+fn extension<'a, T>(cert: &'a Certificate, name: &str) -> Result<Option<T>>
+where
+    T: Decode<'a, Error: Display> + AssociatedOid,
+{
+    cert.tbs_certificate()
+        .get_extension::<T>()
+        .map(|found| found.map(|(_, value)| value))
+        .map_err(|e| EstError::operational(format!("Failed to parse {}: {}", name, e)))
 }
 
 /// Configuration for certificate validation.
@@ -127,26 +209,26 @@ struct AccumulatedNameConstraints {
 /// **NIST SP 800-53 Rev 5:**
 /// - SC-23 (Session Authenticity) - Name constraint enforcement
 /// - IA-5 (Authenticator Management) - Validity period checks
-/// - AU-10 (Non-Repudiation) - Revocation checking support
 ///
 /// # Security Implementation
 ///
 /// This configuration controls security-critical validation behaviors:
 ///
 /// - **max_chain_length**: Prevents denial-of-service from deeply nested chains.
-///   RFC 5280 recommends limiting path length to prevent resource exhaustion.
-///   Default 10 is reasonable for most PKI hierarchies.
+///   Counts every certificate, the end entity and the anchor included.
 ///
-/// - **check_revocation**: Enables CRL/OCSP revocation checking. When true,
-///   certificates are checked against revocation lists to detect compromised keys.
-///   Note: Not yet implemented.
+/// - **check_revocation**: Not yet implemented. When true, the result has a warning that
+///   revocation was not checked. Use the `revocation` module for the check.
 ///
 /// - **enforce_name_constraints**: When true, validates that CA certificates
 ///   only issue for permitted domains/names per RFC 5280 Section 4.2.1.10.
-///   Prevents CAs from issuing for unauthorized namespaces.
+///   Prevents CAs from issuing for unauthorized namespaces. When false, a critical name
+///   constraints extension below the anchor gives a warning.
 ///
-/// - **enforce_policy_constraints**: When true, validates certificate policy
-///   extensions and requirements per RFC 5280 Section 4.2.1.11.
+/// - **enforce_policy_constraints**: When true, requires a certificate policy that is
+///   valid for the whole chain where a CA demands it per RFC 5280 Section 4.2.1.11
+///   (requireExplicitPolicy). When false, critical policy extensions below the anchor give
+///   a warning.
 ///
 /// - **allow_expired**: **TESTING ONLY**. When true, skips validity period checks.
 ///   **WARNING**: Never enable in production - allows use of expired certificates.
@@ -195,17 +277,17 @@ impl Default for ValidationConfig {
 /// - **is_valid**: Boolean indicating if all validation checks passed. Only true
 ///   if errors list is empty.
 ///
-/// - **chain**: The complete validated certificate chain from end-entity to trusted
-///   root. This chain has passed all signature checks, validity period checks, and
-///   constraint validations.
+/// - **chain**: The certificates from the end entity to the trust anchor. If `is_valid` is
+///   false, this is the first chain that reached an anchor, or empty if none did. A
+///   self-issued CA in it need not be the anchor: it can be a CA with a new key.
 ///
-/// - **errors**: Critical validation failures that prevent certificate acceptance.
-///   Each error describes a specific RFC 5280 violation or security check failure.
-///   If any errors exist, is_valid will be false.
+/// - **errors**: Why the certificate is refused: the errors of `chain`, or the reason why
+///   no chain reaches an anchor. Other chains can have failed for other reasons.
+///   Certificate 0 is the end entity. If any errors exist, is_valid will be false.
 ///
-/// - **warnings**: Non-fatal issues detected during validation (e.g., unsupported
-///   features, missing optional extensions). Warnings do not affect is_valid but
-///   should be logged for security monitoring.
+/// - **warnings**: What the validator did not check in `chain`, such as the purpose in a
+///   critical extended key usage. Warnings do not affect is_valid but should be logged for
+///   security monitoring.
 ///
 /// # Security Usage
 ///
@@ -236,7 +318,7 @@ pub struct ValidationResult {
     /// Whether the certificate is valid.
     pub is_valid: bool,
 
-    /// The validated certificate chain (from end-entity to root).
+    /// The certificate chain (from end entity to trust anchor), validated if `is_valid`.
     pub chain: Vec<Certificate>,
 
     /// Validation errors encountered.
@@ -248,7 +330,8 @@ pub struct ValidationResult {
 
 /// Certificate path validator.
 ///
-/// Implements RFC 5280 certificate path validation algorithm.
+/// Implements certification path validation of RFC 5280 Section 6. The
+/// [module documentation](self) lists the steps and what is not checked.
 ///
 /// # Security Controls
 ///
@@ -265,9 +348,6 @@ pub struct ValidationResult {
 ///
 /// # Security Implementation
 ///
-/// This validator implements the complete RFC 5280 Section 6 certification path
-/// validation algorithm with the following security features:
-///
 /// ## Trust Anchor Management (IA-2, IA-5)
 ///
 /// - Trust anchors are the foundation of certificate validation
@@ -277,30 +357,36 @@ pub struct ValidationResult {
 /// - An anchor need not be self-signed: a configured intermediate CA ends the chain
 /// - A certificate that is itself a configured anchor is valid as a chain of one: the
 ///   configuration vouches for it, so its signature is not checked
-/// - The validity period and constraints of the anchor are checked like those of the
-///   other certificates in the chain
+/// - The validity period, CA flag and key usage of the anchor are checked like those of
+///   the other CAs in the chain
+/// - The path length, name and policy constraints of the anchor bind the certificates
+///   below it, which is stricter than RFC 5280 asks for. The anchor itself needs no
+///   certificate policies, and its other extensions are not looked at
 /// - Applications must protect trust anchor store from unauthorized modification
 ///
 /// ## Chain Building (IA-2)
 ///
 /// - Builds certification paths from end-entity to trust anchor
-/// - Validates issuer/subject DN matching
-/// - Searches the anchors before the intermediates that the caller passes
-/// - Refuses a self-issued certificate (subject equals issuer) that is not an anchor
-/// - Tries one path only: if several certificates have the issuer's name, the first
-///   one counts, and there is no second attempt if its key does not match
-/// - Prevents infinite loops in malformed chains
+/// - Compares issuer and subject names without case and spaces for ASCII strings (RFC 5280
+///   Section 7.1). Names with other characters must have the same encoding
+/// - Tries every CA certificate with the issuer's name whose key verifies the signature,
+///   the anchors before the intermediates that the caller passes. So a CA with a new key
+///   (RFC 7030 Section 4.1.3) and cross-certificates are found
+/// - Returns the first path that passes every check. A path that fails does not hide it
+/// - Refuses a self-signed certificate that is not an anchor
+/// - Uses a certificate at most once in a path, and stops after 100 signature checks
 /// - Enforces maximum chain length to prevent DoS
 ///
 /// ## Signature Verification (SC-13, APSC-DV-000170)
 ///
-/// - Verifies all signatures using FIPS-approved algorithms:
+/// - Verifies the signature of every certificate below the anchor:
 ///   * RSA-PKCS#1 v1.5 with SHA-256/384/512 (keys of 1024 bits or more, with `fips`
 ///     2048 bits or more)
 ///   * ECDSA on P-256 or P-384 with SHA-256/384/512 (with `fips` only SHA-256 on
 ///     P-256 and SHA-384 on P-384)
 /// - Rejects MD5 and SHA-1 signatures and RSA keys below the minimum above
 /// - Validates signature algorithm matches key type
+/// - Refuses a certificate whose outer signature algorithm differs from the signed one
 ///
 /// ## Validity Period Checks (IA-5)
 ///
@@ -311,16 +397,35 @@ pub struct ValidationResult {
 ///
 /// ## Name Constraints (SC-23, APSC-DV-003235)
 ///
-/// - Enforces DNS, email, URI, and directory name constraints
-/// - Accumulates constraints from CA certificates in chain
-/// - Validates end-entity certificate complies with all constraints
-/// - Prevents CAs from issuing for unauthorized namespaces
+/// - Checks every certificate below the CA that has them, except self-issued CAs, against
+///   the constraints of each CA
+/// - Compares DNS names, email addresses (also in the subject), URIs, directory names (also
+///   the subject) and IP addresses
+/// - Refuses a certificate with a name of another form, such as a UPN, only if a CA
+///   constrains that form
+/// - Refuses what it cannot decide: URIs without a host name, malformed names, and
+///   wildcards that cover an excluded host
+/// - Does not take the common name as a DNS name
+///
+/// ## Critical Extensions
+///
+/// - Refuses a certificate below the anchor with a critical extension other than
+///   basicConstraints, keyUsage, subjectAltName, nameConstraints, certificatePolicies,
+///   policyConstraints, policyMappings, inhibitAnyPolicy and extendedKeyUsage
+/// - Warns about a critical extendedKeyUsage: the caller has to check the purpose
+/// - Refuses a certificate with two extensions of one type
 ///
 /// ## Policy Constraints (APSC-DV-003235)
 ///
-/// - Processes certificate policy extensions
-/// - Enforces requireExplicitPolicy and inhibitPolicyMapping
-/// - Validates policy requirements across chain
+/// - Processes the chain from the anchor to the end entity (RFC 5280 Section 6.1)
+/// - Enforces requireExplicitPolicy: once it applies, the certificates below the anchor
+///   must have a valid certificate policy in common
+/// - Processes policyMappings, inhibitPolicyMapping and inhibitAnyPolicy
+/// - Without requireExplicitPolicy in the chain, any policies or none are accepted. The
+///   validator does not return the policies; a caller that needs a certain one checks the
+///   end entity itself
+/// - The policies that the anchor lists are no limit for the certificates below it
+/// - Refuses malformed policy extensions
 ///
 /// # Example
 ///
@@ -393,39 +498,21 @@ impl CertificateValidator {
     ///
     /// # RFC 5280 Section 6 Implementation
     ///
-    /// This function implements the complete RFC 5280 Section 6 certification path
-    /// validation algorithm with the following steps:
+    /// 1. **Search the Path** (Section 6.1)
+    ///    - Start from the end-entity certificate
+    ///    - Follow issuers by name and signature to a configured trust anchor, compared as
+    ///      a whole certificate
+    ///    - RSA-PKCS#1 v1.5 or ECDSA P-256/P-384 signatures, with the same algorithm inside
+    ///      and outside of the certificate (Section 4.1.1.2)
     ///
-    /// 1. **Build Certification Path** (Section 6.1.1)
-    ///    - Start from end-entity certificate
-    ///    - Build chain to a configured trust anchor, compared as a whole certificate
-    ///    - Refuse self-issued certificates that are not a trust anchor
-    ///    - Verify issuer/subject name matching
-    ///
-    /// 2. **Verify Signatures** (Section 6.1.3)
-    ///    - RSA-PKCS#1 v1.5 (FIPS 186-4)
-    ///    - ECDSA P-256/P-384 (FIPS 186-4)
-    ///    - Signature algorithm validation
-    ///
-    /// 3. **Check Validity Periods** (Section 6.1.3)
-    ///    - notBefore ≤ current time ≤ notAfter
-    ///    - Prevent use of expired certificates
-    ///
-    /// 4. **Process Basic Constraints** (Section 6.1.4)
-    ///    - CA flag enforcement
-    ///    - Path length constraint checking
-    ///    - EE certificates cannot sign other certificates
-    ///
-    /// 5. **Process Name Constraints** (Section 6.1.5)
-    ///    - DNS subtree constraints
-    ///    - Email address constraints
-    ///    - URI constraints
-    ///    - Directory name constraints
-    ///
-    /// 6. **Process Policy Constraints** (Section 6.1.6)
-    ///    - Certificate policy validation
-    ///    - Explicit policy requirements
-    ///    - Policy mapping inhibition
+    /// 2. **Check Each Certificate from the Anchor to the End Entity**
+    ///    - Validity period (Section 6.1.3 (a))
+    ///    - Names within the constraints of the CAs above (Section 6.1.3 (b), (c))
+    ///    - Certificate policies (Sections 6.1.3 (d) to (f), 6.1.4 (a), (b), (h) to (j),
+    ///      6.1.5 (a), (b), (g))
+    ///    - CA flag, path length and keyCertSign (Section 6.1.4 (k) to (n)). A CA with a
+    ///      pathLenConstraint over 255 is refused, because the decoder does not read it
+    ///    - Critical extensions (Sections 6.1.4 (o), 6.1.5 (f))
     ///
     /// # Arguments
     ///
@@ -436,54 +523,39 @@ impl CertificateValidator {
     ///
     /// A `ValidationResult` with:
     /// - `is_valid`: true if chain passes all validation checks
-    /// - `chain`: validated certificate chain (end-entity to trust anchor)
-    /// - `errors`: validation failures (empty if valid)
+    /// - `chain`: certificate chain (end-entity to trust anchor), empty if there is none
+    /// - `errors`: validation failures (empty if valid). Certificate 0 is the end entity
     /// - `warnings`: non-fatal issues
     ///
     /// # Errors
     ///
-    /// Returns `EstError` if:
-    /// - Chain building fails (no path to trusted root)
-    /// - Certificate parsing fails (malformed DER/ASN.1)
-    /// - Signature verification fails (invalid signature)
-    /// - Constraint violations detected
+    /// None at present. A certificate that is refused is an `Ok` result with `is_valid` false
+    /// and the reasons in `errors`: check `is_valid`.
     ///
     /// # Security Notes
     ///
-    /// - All certificate data is validated before use (SI-10)
-    /// - Signature verification uses FIPS-approved algorithms (APSC-DV-000170)
-    /// - Name constraints prevent CA from issuing for unauthorized domains (SC-23)
-    /// - Path length constraints prevent deep chains (DoS prevention)
+    /// - One validation has a fixed amount of work, since the certificates can come from a
+    ///   peer, and refuses what needs more. Some hundred intermediates, names and name
+    ///   constraints are far below the limit. A path of more than about 1.7 MB is over it,
+    ///   and so are more than about 8 MB of anchors and intermediates
+    /// - Revocation, purpose and expected name are up to the caller
     pub fn validate(
         &self,
         end_entity: &Certificate,
         intermediates: &[Certificate],
     ) -> Result<ValidationResult> {
+        debug!("Starting certificate path validation");
+        Ok(PathSearch::new(self).run(end_entity, intermediates))
+    }
+
+    /// Check a chain from the end entity to a trust anchor whose signatures were verified.
+    ///
+    /// `work` is shared by all chains of one validation.
+    fn check_chain(&self, chain: Vec<Certificate>, work: &mut Work) -> ValidationResult {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
 
-        debug!("Starting certificate path validation");
-
-        // Step 1: Build the certificate chain
-        let chain = match self.build_chain(end_entity, intermediates) {
-            Ok(chain) => chain,
-            Err(e) => {
-                errors.push(format!("Failed to build certificate chain: {}", e));
-                return Ok(ValidationResult {
-                    is_valid: false,
-                    chain: vec![],
-                    errors,
-                    warnings,
-                });
-            }
-        };
-
-        debug!("Built certificate chain with {} certificates", chain.len());
-
-        // Step 2: Verify chain length
-        if chain.is_empty() {
-            return Err(EstError::operational("Empty certificate chain"));
-        }
+        debug!("Checking a chain of {} certificates", chain.len());
 
         if chain.len() > self.config.max_chain_length {
             errors.push(format!(
@@ -492,180 +564,68 @@ impl CertificateValidator {
                 self.config.max_chain_length
             ));
         }
+        self.check_path(&chain, work, &mut errors, &mut warnings);
 
-        // Step 3: Verify each certificate in the chain
-        // Accumulate name constraints from CA certificates (RFC 5280 Section 6.1)
-        let mut accumulated_constraints = AccumulatedNameConstraints::default();
-        // Policy state for policy constraints checking
-        let mut require_explicit_policy: Option<usize> = None;
-        let mut inhibit_policy_mapping: Option<usize> = None;
+        if self.config.check_revocation {
+            warnings.push("Revocation checking not yet implemented".to_string());
+        }
 
-        for (i, cert) in chain.iter().enumerate() {
-            debug!("Validating certificate {}/{}", i + 1, chain.len());
+        ValidationResult {
+            is_valid: errors.is_empty(),
+            chain,
+            errors,
+            warnings,
+        }
+    }
 
-            // Check expiration
+    /// Check the certificates of a chain in one pass from the anchor to the end entity.
+    ///
+    /// `chain` starts with the end entity and has at most `max_chain_length` + 1
+    /// certificates. The constraints of the anchor bind the certificates below it, but the
+    /// anchor itself is checked against none (RFC 5280 §6.1 leaves both to the caller; for
+    /// the constraints see RFC 5937).
+    fn check_path(
+        &self,
+        chain: &[Certificate],
+        work: &mut Work,
+        errors: &mut Vec<String>,
+        warnings: &mut Vec<String>,
+    ) {
+        let mut state = PathState::new(&self.config, chain.len(), work);
+
+        for (i, cert) in chain.iter().enumerate().rev() {
+            debug!("Validating certificate {} of {}", i, chain.len());
+
             if !self.config.allow_expired
                 && let Err(e) = self.check_validity_period(cert)
             {
                 errors.push(format!("Certificate {} invalid: {}", i, e));
             }
 
-            // Check basic constraints
-            if i > 0 {
-                // Not the end-entity cert
-                if let Err(e) = self.check_basic_constraints(cert) {
-                    errors.push(format!("Certificate {} basic constraints: {}", i, e));
-                }
-            }
-
-            // Check name constraints (if enabled)
-            if self.config.enforce_name_constraints {
-                // Apply accumulated name constraints to this certificate
-                if i == 0 && accumulated_constraints.has_constraints {
-                    // Check end-entity against accumulated constraints
-                    if let Err(e) =
-                        self.check_name_against_constraints(cert, &accumulated_constraints)
-                    {
-                        errors.push(format!(
-                            "Certificate {} name constraints violation: {}",
-                            i, e
-                        ));
+            // What the certificates above demand of this one
+            let is_anchor = chain.len().checked_sub(1) == Some(i);
+            if !is_anchor {
+                match critical::check(cert, &self.config) {
+                    Ok(found) => {
+                        warnings.extend(found.iter().map(|w| format!("Certificate {} {}", i, w)));
                     }
+                    Err(e) => errors.push(format!("Certificate {} extensions: {}", i, e)),
                 }
+                state.check(i, cert, errors);
+            }
 
-                // Accumulate constraints from CA certificates for checking subordinate certs
-                if i > 0
-                    && let Err(e) =
-                        self.accumulate_name_constraints(cert, &mut accumulated_constraints)
-                {
-                    errors.push(format!("Certificate {} invalid name constraints: {}", i, e));
+            // What this one, as a CA, demands of those below
+            if i > 0 {
+                let path_len = self.check_basic_constraints(cert).unwrap_or_else(|e| {
+                    errors.push(format!("Certificate {} basic constraints: {}", i, e));
+                    None
+                });
+                if let Err(e) = self.check_key_usage(cert) {
+                    errors.push(format!("Certificate {} key usage: {}", i, e));
                 }
-            }
-
-            // Check policy constraints (if enabled)
-            if self.config.enforce_policy_constraints {
-                // Update policy constraint counters
-                if let Some(ref mut counter) = require_explicit_policy
-                    && *counter > 0
-                {
-                    *counter -= 1;
-                }
-                if let Some(ref mut counter) = inhibit_policy_mapping
-                    && *counter > 0
-                {
-                    *counter -= 1;
-                }
-
-                // Parse and apply policy constraints from this certificate
-                if let Err(e) = self.process_policy_constraints(
-                    cert,
-                    i,
-                    &mut require_explicit_policy,
-                    &mut inhibit_policy_mapping,
-                    &mut errors,
-                ) {
-                    errors.push(format!("Certificate {} policy constraints error: {}", i, e));
-                }
+                state.descend(i, cert, path_len, errors);
             }
         }
-
-        // Step 4: Verify signatures along the chain
-        for i in 0..chain.len() - 1 {
-            if let Err(e) = self.verify_signature(&chain[i], &chain[i + 1]) {
-                errors.push(format!(
-                    "Signature verification failed for certificate {}: {}",
-                    i, e
-                ));
-            }
-        }
-
-        // Step 5: Verify root certificate is trusted
-        if let Some(root) = chain.last()
-            && !self.is_trusted_root(root)
-        {
-            errors.push("Root certificate is not in trust store".to_string());
-        }
-
-        // Step 6: Check revocation status (if enabled)
-        if self.config.check_revocation {
-            warnings.push("Revocation checking not yet implemented".to_string());
-        }
-
-        let is_valid = errors.is_empty();
-
-        Ok(ValidationResult {
-            is_valid,
-            chain,
-            errors,
-            warnings,
-        })
-    }
-
-    /// Build a certificate chain from end-entity to a trust anchor.
-    ///
-    /// The chain ends only at a certificate that is identical to a configured anchor.
-    /// If `max_chain_length` is reached first, the chain is returned as it is and
-    /// [`Self::validate`] refuses it.
-    fn build_chain(
-        &self,
-        end_entity: &Certificate,
-        intermediates: &[Certificate],
-    ) -> Result<Vec<Certificate>> {
-        let mut chain = vec![end_entity.clone()];
-        let mut current = end_entity.clone();
-
-        for _ in 0..self.config.max_chain_length {
-            if self.is_trusted_root(&current) {
-                break;
-            }
-
-            // Only a configured anchor may end the path. A self-issued certificate can
-            // have an issuer with the same name and another key (key rollover, RFC 5280
-            // §6.1), but that search is not supported, so the path is refused here.
-            if self.is_self_signed(&current) {
-                return Err(EstError::operational(
-                    "Self-issued certificate is not a configured trust anchor",
-                ));
-            }
-
-            // RFC 5280 §6.1.1 (d): the anchor is an input of the caller, so the anchors
-            // come before the certificates that arrived with the end entity.
-            let issuer = self
-                .find_issuer_in_trust_anchors(&current)
-                .or_else(|| self.find_issuer(&current, intermediates))
-                .ok_or_else(|| EstError::operational("Could not find certificate issuer"))?;
-
-            chain.push(issuer.clone());
-            current = issuer;
-        }
-
-        Ok(chain)
-    }
-
-    /// Find the issuer of a certificate in the provided set.
-    fn find_issuer(&self, cert: &Certificate, candidates: &[Certificate]) -> Option<Certificate> {
-        let issuer_dn = &cert.tbs_certificate().issuer();
-
-        for candidate in candidates {
-            let subject_dn = &candidate.tbs_certificate().subject();
-            if subject_dn == issuer_dn {
-                return Some(candidate.clone());
-            }
-        }
-
-        None
-    }
-
-    /// Find the issuer in trust anchors.
-    fn find_issuer_in_trust_anchors(&self, cert: &Certificate) -> Option<Certificate> {
-        self.find_issuer(cert, &self.trust_anchors)
-    }
-
-    /// Check if a certificate is self-signed.
-    fn is_self_signed(&self, cert: &Certificate) -> bool {
-        let subject = &cert.tbs_certificate().subject();
-        let issuer = &cert.tbs_certificate().issuer();
-        subject == issuer
     }
 
     /// Check if a certificate is identical to a configured trust anchor.
@@ -761,8 +721,25 @@ impl CertificateValidator {
         (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
     }
 
-    /// Check basic constraints extension.
-    fn check_basic_constraints(&self, cert: &Certificate) -> Result<()> {
+    /// Check that a CA may sign certificates (RFC 5280 §4.2.1.3, §6.1.4 (n)).
+    ///
+    /// A CA without keyUsage is accepted: §6.1.4 (n) checks the extension only if it is
+    /// present.
+    fn check_key_usage(&self, cert: &Certificate) -> Result<()> {
+        let usage = cert
+            .tbs_certificate()
+            .get_extension::<KeyUsage>()
+            .map_err(|e| EstError::operational(format!("Failed to parse key usage: {}", e)))?;
+        match usage {
+            Some((_, usage)) if !usage.key_cert_sign() => Err(EstError::operational(
+                "CA certificate has a key usage without keyCertSign",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Check basic constraints extension and return its pathLenConstraint.
+    fn check_basic_constraints(&self, cert: &Certificate) -> Result<Option<u8>> {
         use der::Decode;
         use x509_cert::ext::pkix::BasicConstraints;
 
@@ -783,15 +760,8 @@ impl CertificateValidator {
                                 ));
                             }
 
-                            // Check pathLenConstraint if present
-                            if let Some(path_len) = bc.path_len_constraint {
-                                debug!("CA certificate has path length constraint: {}", path_len);
-                                // Note: Path length validation should be enforced during
-                                // chain building, not just at this check point
-                            }
-
                             debug!("CA certificate has valid Basic Constraints (cA=TRUE)");
-                            return Ok(());
+                            return Ok(bc.path_len_constraint);
                         }
                         Err(e) => {
                             return Err(EstError::operational(format!(
@@ -827,7 +797,7 @@ impl CertificateValidator {
     /// # Implementation
     ///
     /// Verifies the digital signature on a certificate using the issuer's public key.
-    /// Only FIPS 140-2 approved algorithms are supported (FIPS 186-4):
+    /// These algorithms are supported:
     ///
     /// **RSA Signatures** (FIPS 186-4):
     /// - RSA-PKCS#1 v1.5 with SHA-256/384/512
@@ -845,13 +815,21 @@ impl CertificateValidator {
     /// - RSA keys below 2048 bits are accepted without `fips` for old CAs only; they do
     ///   not meet NIST SP 800-131A
     /// - ECDSA ≥256 bits provide equivalent 128-bit security
-    /// - All algorithms validated by NIST CMVP
+    /// - The AWS-LC FIPS module does the check only with `fips`
     fn verify_signature(&self, cert: &Certificate, issuer: &Certificate) -> Result<()> {
         use der::Encode;
 
         // Get the signature algorithm from the certificate
         let sig_alg = cert.signature_algorithm();
         let sig_alg_oid = &sig_alg.oid;
+
+        // RFC 5280 §4.1.1.2: the field outside the signature MUST equal the signed one,
+        // parameters included.
+        if sig_alg != cert.tbs_certificate().signature() {
+            return Err(EstError::operational(
+                "Signature algorithm of the certificate differs from the signed one",
+            ));
+        }
 
         // Get the issuer's public key
         let issuer_spki = &issuer.tbs_certificate().subject_public_key_info();
@@ -897,6 +875,7 @@ impl CertificateValidator {
         // RustCrypto path is used otherwise.
         match *sig_alg_oid {
             RSA_SHA256 | RSA_SHA384 | RSA_SHA512 => {
+                check_rsa_key(issuer_spki)?;
                 #[cfg(feature = "fips")]
                 self.verify_signature_fips(*sig_alg_oid, issuer_spki, &tbs_bytes, signature)?;
                 #[cfg(not(feature = "fips"))]
@@ -941,6 +920,8 @@ impl CertificateValidator {
         tbs_bytes: &[u8],
         signature: &[u8],
     ) -> Result<()> {
+        use const_oid::db::rfc5912::{SECP_256_R_1, SECP_384_R_1};
+
         use aws_lc_rs::signature::{
             self, ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, RSA_PKCS1_2048_8192_SHA256,
             RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, UnparsedPublicKey,
@@ -961,8 +942,14 @@ impl CertificateValidator {
             RSA_SHA256 => &RSA_PKCS1_2048_8192_SHA256,
             RSA_SHA384 => &RSA_PKCS1_2048_8192_SHA384,
             RSA_SHA512 => &RSA_PKCS1_2048_8192_SHA512,
-            ECDSA_SHA256 => &ECDSA_P256_SHA256_ASN1,
-            ECDSA_SHA384 => &ECDSA_P384_SHA384_ASN1,
+            ECDSA_SHA256 => {
+                check_curve(issuer_spki, SECP_256_R_1)?;
+                &ECDSA_P256_SHA256_ASN1
+            }
+            ECDSA_SHA384 => {
+                check_curve(issuer_spki, SECP_384_R_1)?;
+                &ECDSA_P384_SHA384_ASN1
+            }
             other => {
                 return Err(EstError::operational(format!(
                     "Unsupported signature algorithm for FIPS verification: {}",
@@ -1047,549 +1034,31 @@ impl CertificateValidator {
 
         Ok(())
     }
+}
 
-    /// Accumulate name constraints from a CA certificate.
-    ///
-    /// Per RFC 5280 Section 6.1.4, name constraints from CA certificates
-    /// are accumulated and applied to all certificates issued by that CA.
-    fn accumulate_name_constraints(
-        &self,
-        cert: &Certificate,
-        accumulated: &mut AccumulatedNameConstraints,
-    ) -> Result<()> {
-        let Some(extensions) = &cert.tbs_certificate().extensions() else {
-            return Ok(());
-        };
-
-        for ext in extensions.iter() {
-            if ext.extn_id == NAME_CONSTRAINTS_OID {
-                debug!("Found name constraints extension");
-
-                // Parse the NameConstraints extension
-                let nc = NameConstraints::from_der(ext.extn_value.as_bytes()).map_err(|e| {
-                    EstError::operational(format!("Failed to parse name constraints: {}", e))
-                })?;
-
-                // Process permitted subtrees
-                if let Some(permitted) = &nc.permitted_subtrees {
-                    self.add_subtrees_to_accumulated(permitted, accumulated, true);
-                }
-
-                // Process excluded subtrees
-                if let Some(excluded) = &nc.excluded_subtrees {
-                    self.add_subtrees_to_accumulated(excluded, accumulated, false);
-                }
-
-                accumulated.has_constraints = true;
-            }
-        }
-
-        Ok(())
+/// An RSA signature needs a key of the type rsaEncryption. RFC 4055 §1.2: a key of the type
+/// id-RSASSA-PSS is for PSS signatures only.
+fn check_rsa_key(spki: &spki::SubjectPublicKeyInfoOwned) -> Result<()> {
+    if spki.algorithm.oid == const_oid::db::rfc5912::RSA_ENCRYPTION {
+        return Ok(());
     }
+    Err(EstError::operational(format!(
+        "RSA PKCS#1 v1.5 signature, but the key type is {}",
+        spki.algorithm.oid
+    )))
+}
 
-    /// Add subtrees from a GeneralSubtrees to accumulated constraints.
-    fn add_subtrees_to_accumulated(
-        &self,
-        subtrees: &GeneralSubtrees,
-        accumulated: &mut AccumulatedNameConstraints,
-        is_permitted: bool,
-    ) {
-        for subtree in subtrees.iter() {
-            self.add_subtree_to_accumulated(subtree, accumulated, is_permitted);
-        }
+/// The FIPS module takes the curve from the algorithm, so the key has to name the same one.
+#[cfg(feature = "fips")]
+fn check_curve(spki: &spki::SubjectPublicKeyInfoOwned, expected: ObjectIdentifier) -> Result<()> {
+    let curve = crate::ecdsa_verify::named_curve(spki)?;
+    if curve == expected {
+        return Ok(());
     }
-
-    /// Add a single GeneralSubtree to accumulated constraints.
-    fn add_subtree_to_accumulated(
-        &self,
-        subtree: &GeneralSubtree,
-        accumulated: &mut AccumulatedNameConstraints,
-        is_permitted: bool,
-    ) {
-        use der::Encode;
-
-        match &subtree.base {
-            GeneralName::DnsName(dns) => {
-                let dns_str = dns.to_string();
-                if is_permitted {
-                    accumulated.permitted_dns.push(dns_str);
-                } else {
-                    accumulated.excluded_dns.push(dns_str);
-                }
-            }
-            GeneralName::Rfc822Name(email) => {
-                let email_str = email.to_string();
-                if is_permitted {
-                    accumulated.permitted_email.push(email_str);
-                } else {
-                    accumulated.excluded_email.push(email_str);
-                }
-            }
-            GeneralName::UniformResourceIdentifier(uri) => {
-                let uri_str = uri.to_string();
-                if is_permitted {
-                    accumulated.permitted_uri.push(uri_str);
-                } else {
-                    accumulated.excluded_uri.push(uri_str);
-                }
-            }
-            GeneralName::DirectoryName(dn) => {
-                // Store as DER for comparison
-                if let Ok(der_bytes) = dn.to_der() {
-                    if is_permitted {
-                        accumulated.permitted_dir_names.push(der_bytes);
-                    } else {
-                        accumulated.excluded_dir_names.push(der_bytes);
-                    }
-                }
-            }
-            _ => {
-                debug!("Ignoring unsupported GeneralName type in name constraints");
-            }
-        }
-    }
-
-    /// Check if a certificate's names comply with accumulated name constraints.
-    fn check_name_against_constraints(
-        &self,
-        cert: &Certificate,
-        constraints: &AccumulatedNameConstraints,
-    ) -> Result<()> {
-        use der::Encode;
-
-        // Check subject DN against directory name constraints
-        if !constraints.permitted_dir_names.is_empty() || !constraints.excluded_dir_names.is_empty()
-        {
-            let subject_der =
-                cert.tbs_certificate().subject().to_der().map_err(|e| {
-                    EstError::operational(format!("Failed to encode subject: {}", e))
-                })?;
-
-            // Check excluded first (exclusion takes precedence per RFC 5280)
-            for excluded in &constraints.excluded_dir_names {
-                if self.dn_is_within_subtree(&subject_der, excluded) {
-                    return Err(EstError::operational(
-                        "Subject DN matches excluded name constraint",
-                    ));
-                }
-            }
-
-            // Check permitted (if any permitted are specified, subject must match one)
-            if !constraints.permitted_dir_names.is_empty() {
-                let mut found_permitted = false;
-                for permitted in &constraints.permitted_dir_names {
-                    if self.dn_is_within_subtree(&subject_der, permitted) {
-                        found_permitted = true;
-                        break;
-                    }
-                }
-                if !found_permitted {
-                    return Err(EstError::operational(
-                        "Subject DN does not match any permitted name constraint",
-                    ));
-                }
-            }
-        }
-
-        // Check Subject Alternative Name extension for DNS, email, and URI constraints
-        if let Some(extensions) = &cert.tbs_certificate().extensions() {
-            let san_oid = ObjectIdentifier::new_unwrap("2.5.29.17");
-
-            for ext in extensions.iter() {
-                if ext.extn_id == san_oid {
-                    // Parse SAN and check each name
-                    self.check_san_against_constraints(ext.extn_value.as_bytes(), constraints)?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Check if a DN is within a subtree (simplified: checks for prefix match).
-    fn dn_is_within_subtree(&self, subject_der: &[u8], subtree_der: &[u8]) -> bool {
-        // Simplified check: for DN constraints, we check if the subject
-        // has the subtree as a suffix (i.e., the subtree is a base DN)
-        // A proper implementation would parse and compare RDN by RDN
-        subject_der.ends_with(subtree_der) || subject_der == subtree_der || subtree_der.is_empty()
-    }
-
-    /// Check Subject Alternative Name against constraints.
-    fn check_san_against_constraints(
-        &self,
-        san_bytes: &[u8],
-        constraints: &AccumulatedNameConstraints,
-    ) -> Result<()> {
-        use x509_cert::ext::pkix::SubjectAltName;
-
-        let san = SubjectAltName::from_der(san_bytes)
-            .map_err(|e| EstError::operational(format!("Failed to parse SAN: {}", e)))?;
-
-        for name in san.0.iter() {
-            match name {
-                GeneralName::DnsName(dns) => {
-                    let dns_str = dns.to_string();
-                    self.check_dns_constraint(&dns_str, constraints)?;
-                }
-                GeneralName::Rfc822Name(email) => {
-                    let email_str = email.to_string();
-                    self.check_email_constraint(&email_str, constraints)?;
-                }
-                GeneralName::UniformResourceIdentifier(uri) => {
-                    let uri_str = uri.to_string();
-                    self.check_uri_constraint(&uri_str, constraints)?;
-                }
-                _ => {
-                    // Other name types not constrained by our current implementation
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Check a DNS name against DNS name constraints.
-    ///
-    /// # Security Controls
-    ///
-    /// **NIST SP 800-53 Rev 5:**
-    /// - SC-23: Session Authenticity (name constraints enforce authorized domains)
-    /// - SI-10: Information Input Validation (DNS name validation)
-    ///
-    /// **Application Development STIG V5R3:**
-    /// - APSC-DV-000500 (CAT I): Input validation of DNS names
-    /// - APSC-DV-003235 (CAT I): Name constraint processing per RFC 5280
-    ///
-    /// # RFC 5280 Section 4.2.1.10
-    ///
-    /// Name constraints restrict the DNS names for which a CA can issue certificates.
-    /// This prevents a CA from issuing certificates for unauthorized domains.
-    ///
-    /// Processing order (RFC 5280):
-    /// 1. Check against excluded subtrees first (any match fails validation)
-    /// 2. If permitted subtrees exist, name must match at least one
-    ///
-    /// # Security Implementation
-    ///
-    /// - Case-insensitive matching (DNS is case-insensitive)
-    /// - Label boundary matching (prevents partial label matches)
-    /// - Subdomain matching (permits subdomains unless excluded)
-    /// - Empty permitted list allows all (unless explicitly excluded)
-    fn check_dns_constraint(
-        &self,
-        dns: &str,
-        constraints: &AccumulatedNameConstraints,
-    ) -> Result<()> {
-        // Check excluded first
-        for excluded in &constraints.excluded_dns {
-            if self.dns_matches_constraint(dns, excluded) {
-                return Err(EstError::operational(format!(
-                    "DNS name '{}' matches excluded constraint '{}'",
-                    dns, excluded
-                )));
-            }
-        }
-
-        // Check permitted (if any specified)
-        if !constraints.permitted_dns.is_empty() {
-            let mut found = false;
-            for permitted in &constraints.permitted_dns {
-                if self.dns_matches_constraint(dns, permitted) {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return Err(EstError::operational(format!(
-                    "DNS name '{}' does not match any permitted constraint",
-                    dns
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Check if a DNS name matches a constraint (supports wildcards).
-    ///
-    /// Per RFC 5280 Section 4.2.1.10:
-    /// - A name matches if it is a subdomain (labels separated by dots)
-    /// - Constraint ".example.com" matches "www.example.com" but NOT "evilexample.com"
-    /// - Exact matches are also allowed
-    fn dns_matches_constraint(&self, dns: &str, constraint: &str) -> bool {
-        let dns_lower = dns.to_lowercase();
-        let constraint_lower = constraint.to_lowercase();
-
-        // If constraint starts with '.', it's a domain suffix constraint
-        if let Some(suffix) = constraint_lower.strip_prefix('.') {
-            // Must either be exact match to suffix, or end with the full constraint including the dot
-            // This ensures label boundary: "www.example.com" matches ".example.com"
-            // but "evilexample.com" does NOT match ".example.com"
-            dns_lower == suffix || dns_lower.ends_with(&format!(".{}", suffix))
-        } else {
-            // No leading dot: constraint is for exact domain or its subdomains
-            // "example.com" matches itself and "www.example.com" but not "evilexample.com"
-            if dns_lower == constraint_lower {
-                return true;
-            }
-            // Check if it's a subdomain: must end with ".<constraint>"
-            // This ensures we have a label boundary (the dot)
-            dns_lower.ends_with(&format!(".{}", constraint_lower))
-        }
-    }
-
-    /// Check an email address against email constraints.
-    fn check_email_constraint(
-        &self,
-        email: &str,
-        constraints: &AccumulatedNameConstraints,
-    ) -> Result<()> {
-        // Check excluded first
-        for excluded in &constraints.excluded_email {
-            if self.email_matches_constraint(email, excluded) {
-                return Err(EstError::operational(format!(
-                    "Email '{}' matches excluded constraint '{}'",
-                    email, excluded
-                )));
-            }
-        }
-
-        // Check permitted
-        if !constraints.permitted_email.is_empty() {
-            let mut found = false;
-            for permitted in &constraints.permitted_email {
-                if self.email_matches_constraint(email, permitted) {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return Err(EstError::operational(format!(
-                    "Email '{}' does not match any permitted constraint",
-                    email
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Check if an email matches a constraint.
-    fn email_matches_constraint(&self, email: &str, constraint: &str) -> bool {
-        let email_lower = email.to_lowercase();
-        let constraint_lower = constraint.to_lowercase();
-
-        // Constraint can be:
-        // 1. Full email address (exact match)
-        // 2. Domain (matches @domain)
-        // 3. .domain (matches @subdomain.domain)
-
-        if constraint_lower.contains('@') {
-            // Full email address - exact match
-            email_lower == constraint_lower
-        } else if let Some(suffix) = constraint_lower.strip_prefix('.') {
-            // Domain suffix
-            email_lower.ends_with(&constraint_lower)
-                || email_lower.ends_with(&format!("@{}", suffix))
-        } else {
-            // Domain - matches @domain exactly
-            email_lower.ends_with(&format!("@{}", constraint_lower))
-        }
-    }
-
-    /// Check a URI against URI constraints.
-    fn check_uri_constraint(
-        &self,
-        uri: &str,
-        constraints: &AccumulatedNameConstraints,
-    ) -> Result<()> {
-        // Check excluded first
-        for excluded in &constraints.excluded_uri {
-            if self.uri_matches_constraint(uri, excluded) {
-                return Err(EstError::operational(format!(
-                    "URI '{}' matches excluded constraint '{}'",
-                    uri, excluded
-                )));
-            }
-        }
-
-        // Check permitted
-        if !constraints.permitted_uri.is_empty() {
-            let mut found = false;
-            for permitted in &constraints.permitted_uri {
-                if self.uri_matches_constraint(uri, permitted) {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return Err(EstError::operational(format!(
-                    "URI '{}' does not match any permitted constraint",
-                    uri
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Check if a URI matches a constraint (host-based matching).
-    fn uri_matches_constraint(&self, uri: &str, constraint: &str) -> bool {
-        // Extract host from URI
-        let uri_host = uri
-            .strip_prefix("http://")
-            .or_else(|| uri.strip_prefix("https://"))
-            .and_then(|s| s.split('/').next())
-            .unwrap_or(uri);
-
-        self.dns_matches_constraint(uri_host, constraint)
-    }
-
-    /// Process policy constraints from a certificate.
-    fn process_policy_constraints(
-        &self,
-        cert: &Certificate,
-        cert_index: usize,
-        require_explicit_policy: &mut Option<usize>,
-        inhibit_policy_mapping: &mut Option<usize>,
-        errors: &mut Vec<String>,
-    ) -> Result<()> {
-        let Some(extensions) = &cert.tbs_certificate().extensions() else {
-            return Ok(());
-        };
-
-        // Check for Policy Constraints extension
-        for ext in extensions.iter() {
-            if ext.extn_id == POLICY_CONSTRAINTS_OID {
-                debug!(
-                    "Found policy constraints extension in certificate {}",
-                    cert_index
-                );
-
-                // Parse policy constraints manually (TLV format)
-                // PolicyConstraints ::= SEQUENCE {
-                //   requireExplicitPolicy [0] SkipCerts OPTIONAL,
-                //   inhibitPolicyMapping  [1] SkipCerts OPTIONAL
-                // }
-                let bytes = ext.extn_value.as_bytes();
-                self.parse_policy_constraints(
-                    bytes,
-                    require_explicit_policy,
-                    inhibit_policy_mapping,
-                )?;
-            }
-
-            // Check for Certificate Policies extension when explicit policy is required
-            if ext.extn_id == CERTIFICATE_POLICIES_OID
-                && let Some(0) = require_explicit_policy
-            {
-                // We've reached a certificate where explicit policy is required
-                // and it has certificate policies - this is valid
-                debug!(
-                    "Certificate {} has required certificate policies",
-                    cert_index
-                );
-            }
-        }
-
-        // If require_explicit_policy counter reached 0, certificate must have policies
-        if let Some(0) = require_explicit_policy {
-            let has_policies = extensions
-                .iter()
-                .any(|ext| ext.extn_id == CERTIFICATE_POLICIES_OID);
-
-            if !has_policies {
-                errors.push(format!(
-                    "Certificate {} is missing required certificate policies",
-                    cert_index
-                ));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Parse Policy Constraints extension from DER bytes.
-    fn parse_policy_constraints(
-        &self,
-        bytes: &[u8],
-        require_explicit_policy: &mut Option<usize>,
-        inhibit_policy_mapping: &mut Option<usize>,
-    ) -> Result<()> {
-        // PolicyConstraints is a SEQUENCE containing optional tagged integers
-        if bytes.is_empty() || bytes[0] != 0x30 {
-            return Err(EstError::operational(
-                "Invalid policy constraints: not a SEQUENCE",
-            ));
-        }
-
-        let (_, content) = self.parse_tlv(bytes)?;
-        let mut pos = 0;
-
-        while pos < content.len() {
-            let tag = content[pos];
-            let (len, value) = self.parse_tlv(&content[pos..])?;
-            let total_len = if len < 128 { 2 + len } else { 3 + len };
-
-            match tag {
-                0x80 => {
-                    // [0] requireExplicitPolicy
-                    if !value.is_empty() {
-                        let skip_certs = value[0] as usize;
-                        *require_explicit_policy = Some(skip_certs);
-                        debug!("requireExplicitPolicy: {}", skip_certs);
-                    }
-                }
-                0x81 => {
-                    // [1] inhibitPolicyMapping
-                    if !value.is_empty() {
-                        let skip_certs = value[0] as usize;
-                        *inhibit_policy_mapping = Some(skip_certs);
-                        debug!("inhibitPolicyMapping: {}", skip_certs);
-                    }
-                }
-                _ => {
-                    debug!("Unknown policy constraints tag: 0x{:02x}", tag);
-                }
-            }
-
-            pos += total_len;
-        }
-
-        Ok(())
-    }
-
-    /// Parse a TLV (Tag-Length-Value) structure and return (length, value).
-    fn parse_tlv<'a>(&self, bytes: &'a [u8]) -> Result<(usize, &'a [u8])> {
-        if bytes.len() < 2 {
-            return Err(EstError::operational("TLV too short"));
-        }
-
-        let _tag = bytes[0];
-        let len_byte = bytes[1];
-
-        let (len, header_len) = if len_byte < 128 {
-            (len_byte as usize, 2)
-        } else if len_byte == 0x81 {
-            if bytes.len() < 3 {
-                return Err(EstError::operational("TLV length field truncated"));
-            }
-            (bytes[2] as usize, 3)
-        } else if len_byte == 0x82 {
-            if bytes.len() < 4 {
-                return Err(EstError::operational("TLV length field truncated"));
-            }
-            (((bytes[2] as usize) << 8) | (bytes[3] as usize), 4)
-        } else {
-            return Err(EstError::operational("Unsupported TLV length encoding"));
-        };
-
-        if bytes.len() < header_len + len {
-            return Err(EstError::operational("TLV value truncated"));
-        }
-
-        Ok((len, &bytes[header_len..header_len + len]))
-    }
+    Err(EstError::operational(format!(
+        "Unsupported elliptic curve {} for this ECDSA signature algorithm",
+        curve
+    )))
 }
 
 /// Helper function to extract common name from certificate subject.
@@ -1685,6 +1154,7 @@ pub fn is_ca_certificate(cert: &Certificate) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use der::Encode;
 
     // NOTE: Test code uses unwrap() deliberately - test fixtures are known valid
     // and panics in tests provide clear failure messages. See ERROR-HANDLING-PATTERNS.md
@@ -1712,218 +1182,6 @@ mod tests {
         assert!(result.is_valid);
         assert!(result.errors.is_empty());
         assert!(result.warnings.is_empty());
-    }
-
-    #[test]
-    fn test_dns_constraint_matching() {
-        let validator = CertificateValidator::new(vec![]);
-
-        // Exact match
-        assert!(validator.dns_matches_constraint("example.com", "example.com"));
-
-        // Subdomain match
-        assert!(validator.dns_matches_constraint("sub.example.com", "example.com"));
-        assert!(validator.dns_matches_constraint("deep.sub.example.com", "example.com"));
-
-        // Dot-prefixed constraint (domain suffix)
-        assert!(validator.dns_matches_constraint("sub.example.com", ".example.com"));
-        assert!(validator.dns_matches_constraint("example.com", ".example.com"));
-
-        // Case insensitive
-        assert!(validator.dns_matches_constraint("EXAMPLE.COM", "example.com"));
-        assert!(validator.dns_matches_constraint("example.com", "EXAMPLE.COM"));
-
-        // Non-matches
-        assert!(!validator.dns_matches_constraint("example.org", "example.com"));
-        assert!(!validator.dns_matches_constraint("notexample.com", "example.com"));
-    }
-
-    #[test]
-    fn test_email_constraint_matching() {
-        let validator = CertificateValidator::new(vec![]);
-
-        // Exact email match
-        assert!(validator.email_matches_constraint("user@example.com", "user@example.com"));
-
-        // Domain match
-        assert!(validator.email_matches_constraint("user@example.com", "example.com"));
-        assert!(validator.email_matches_constraint("other@example.com", "example.com"));
-
-        // Dot-prefixed domain suffix
-        assert!(validator.email_matches_constraint("user@sub.example.com", ".example.com"));
-
-        // Case insensitive
-        assert!(validator.email_matches_constraint("USER@EXAMPLE.COM", "example.com"));
-
-        // Non-matches
-        assert!(!validator.email_matches_constraint("user@other.com", "example.com"));
-        assert!(!validator.email_matches_constraint("user@notexample.com", "example.com"));
-    }
-
-    #[test]
-    fn test_uri_constraint_matching() {
-        let validator = CertificateValidator::new(vec![]);
-
-        // HTTP URI matching
-        assert!(validator.uri_matches_constraint("http://example.com/path", "example.com"));
-        assert!(validator.uri_matches_constraint("https://example.com/path", "example.com"));
-
-        // Subdomain matching
-        assert!(validator.uri_matches_constraint("https://sub.example.com/path", "example.com"));
-
-        // Dot-prefixed constraint
-        assert!(validator.uri_matches_constraint("https://sub.example.com/", ".example.com"));
-
-        // Non-matches
-        assert!(!validator.uri_matches_constraint("https://other.com/", "example.com"));
-    }
-
-    #[test]
-    fn test_accumulated_name_constraints() {
-        let mut acc = AccumulatedNameConstraints::default();
-
-        assert!(!acc.has_constraints);
-        assert!(acc.permitted_dns.is_empty());
-        assert!(acc.excluded_dns.is_empty());
-
-        acc.permitted_dns.push("example.com".to_string());
-        acc.excluded_dns.push("bad.example.com".to_string());
-        acc.has_constraints = true;
-
-        assert!(acc.has_constraints);
-        assert_eq!(acc.permitted_dns.len(), 1);
-        assert_eq!(acc.excluded_dns.len(), 1);
-    }
-
-    #[test]
-    fn test_dns_constraint_checking() {
-        let validator = CertificateValidator::new(vec![]);
-        let mut constraints = AccumulatedNameConstraints::default();
-
-        // With no constraints, everything should pass
-        assert!(
-            validator
-                .check_dns_constraint("anything.com", &constraints)
-                .is_ok()
-        );
-
-        // Add permitted constraint
-        constraints.permitted_dns.push("example.com".to_string());
-
-        // Matching DNS should pass
-        assert!(
-            validator
-                .check_dns_constraint("example.com", &constraints)
-                .is_ok()
-        );
-        assert!(
-            validator
-                .check_dns_constraint("sub.example.com", &constraints)
-                .is_ok()
-        );
-
-        // Non-matching DNS should fail
-        assert!(
-            validator
-                .check_dns_constraint("other.com", &constraints)
-                .is_err()
-        );
-
-        // Add excluded constraint
-        constraints.excluded_dns.push("bad.example.com".to_string());
-
-        // Excluded should fail even if permitted matches
-        assert!(
-            validator
-                .check_dns_constraint("bad.example.com", &constraints)
-                .is_err()
-        );
-        assert!(
-            validator
-                .check_dns_constraint("sub.bad.example.com", &constraints)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_email_constraint_checking() {
-        let validator = CertificateValidator::new(vec![]);
-        let mut constraints = AccumulatedNameConstraints::default();
-
-        // Add permitted domain
-        constraints.permitted_email.push("example.com".to_string());
-
-        // Matching emails should pass
-        assert!(
-            validator
-                .check_email_constraint("user@example.com", &constraints)
-                .is_ok()
-        );
-
-        // Non-matching should fail
-        assert!(
-            validator
-                .check_email_constraint("user@other.com", &constraints)
-                .is_err()
-        );
-
-        // Add excluded email
-        constraints
-            .excluded_email
-            .push("blocked@example.com".to_string());
-
-        // Excluded email should fail
-        assert!(
-            validator
-                .check_email_constraint("blocked@example.com", &constraints)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_parse_tlv() {
-        let validator = CertificateValidator::new(vec![]);
-
-        // Simple TLV: tag=0x02 (INTEGER), length=0x01, value=0x05
-        let simple = [0x02, 0x01, 0x05];
-        let (len, value) = validator.parse_tlv(&simple).unwrap();
-        assert_eq!(len, 1);
-        assert_eq!(value, &[0x05]);
-
-        // Long form length (1 byte): tag=0x04, length=0x81 0x80 (128 bytes)
-        let mut long_form = vec![0x04, 0x81, 0x80];
-        long_form.extend(vec![0x00; 128]);
-        let (len, value) = validator.parse_tlv(&long_form).unwrap();
-        assert_eq!(len, 128);
-        assert_eq!(value.len(), 128);
-
-        // Too short should error
-        let too_short = [0x02];
-        assert!(validator.parse_tlv(&too_short).is_err());
-    }
-
-    #[test]
-    fn test_dn_is_within_subtree() {
-        let validator = CertificateValidator::new(vec![]);
-
-        // Exact match
-        let subject = vec![0x30, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05];
-        let subtree = vec![0x30, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05];
-        assert!(validator.dn_is_within_subtree(&subject, &subtree));
-
-        // Suffix match (subject ends with subtree)
-        let subject = vec![
-            0x30, 0x0A, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
-        ];
-        let subtree = vec![0x06, 0x07, 0x08, 0x09, 0x0A];
-        assert!(validator.dn_is_within_subtree(&subject, &subtree));
-
-        // Empty subtree matches everything
-        assert!(validator.dn_is_within_subtree(&subject, &[]));
-
-        // Non-match
-        let subtree = vec![0xFF, 0xFF];
-        assert!(!validator.dn_is_within_subtree(&subject, &subtree));
     }
 
     // NOTE: Test code uses unwrap() deliberately - test fixtures are known valid
@@ -1981,6 +1239,69 @@ mod tests {
         assert_eq!(rsa1024.is_ok(), cfg!(not(feature = "fips")));
     }
 
+    // --- Hash and key type of signatures ---
+
+    /// All were made and checked with OpenSSL. The CA has an RSA key of 3072 bits.
+    #[test]
+    fn test_rsa_signature_with_every_hash() {
+        let validator = CertificateValidator::new(vec![]);
+        let ca = include_bytes!("../tests/fixtures/rsa_hashes/ca.pem");
+        let ca = load_cert_from_pem(ca);
+        for leaf in [
+            &include_bytes!("../tests/fixtures/rsa_hashes/leaf-sha256.pem")[..],
+            include_bytes!("../tests/fixtures/rsa_hashes/leaf-sha384.pem"),
+            include_bytes!("../tests/fixtures/rsa_hashes/leaf-sha512.pem"),
+        ] {
+            let der = load_cert_from_pem(leaf).to_der().unwrap();
+            let verify = |der: &[u8]| {
+                let leaf = Certificate::from_der(der).unwrap();
+                validator.verify_signature(&leaf, &ca)
+            };
+            verify(&der).unwrap();
+
+            // The signature is the last field.
+            let mut bad_signature = der.clone();
+            *bad_signature.last_mut().unwrap() ^= 0x01;
+            let err = verify(&bad_signature).unwrap_err().to_string();
+            assert!(err.contains("verification failed"), "{err}");
+
+            let serial = [0x02, 0x02, 0x10, 0x00];
+            let at = der.windows(4).position(|w| w == serial).unwrap();
+            let mut bad_serial = der.clone();
+            bad_serial[at + 3] = 0x01;
+            let err = verify(&bad_serial).unwrap_err().to_string();
+            assert!(err.contains("verification failed"), "{err}");
+        }
+    }
+
+    /// The key bytes stay the same and would verify the signature.
+    #[test]
+    fn test_key_type_has_to_fit_the_signature_algorithm() {
+        let validator = CertificateValidator::new(vec![]);
+        // The last byte of the key type: rsaEncryption becomes id-RSASSA-PSS, and
+        // id-ecPublicKey a type that does not exist.
+        for (kind, oid, other, other_oid) in [
+            ("rsa", &RSA_KEY[..], 0x0a, "1.2.840.113549.1.1.10"),
+            ("p256", &EC_KEY[..], 0x02, "1.2.840.10045.2.2"),
+        ] {
+            let ca = path_cert(kind, "ca");
+            let leaf = path_cert(kind, "leaf-listed");
+            validator.verify_signature(&leaf, &ca).unwrap();
+
+            let mut der = ca.to_der().unwrap();
+            let at = der.windows(oid.len()).position(|w| w == oid).unwrap();
+            der[at + oid.len() - 1] = other;
+            let ca = Certificate::from_der(&der).unwrap();
+            let err = validator.verify_signature(&leaf, &ca).unwrap_err();
+            let expected = format!("the key type is {other_oid}");
+            assert!(err.to_string().contains(&expected), "{kind}: {err}");
+        }
+    }
+
+    /// rsaEncryption and id-ecPublicKey in DER
+    const RSA_KEY: [u8; 11] = [6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1];
+    const EC_KEY: [u8; 9] = [6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1];
+
     // --- CertificateValidator construction ---
 
     #[test]
@@ -2009,27 +1330,13 @@ mod tests {
         assert!(validator.config.allow_expired);
     }
 
-    // --- is_self_signed ---
+    // --- is_self_issued ---
 
     #[test]
-    fn test_ca_is_self_signed() {
-        let ca = ca_cert();
-        let validator = CertificateValidator::new(vec![]);
-        assert!(validator.is_self_signed(&ca));
-    }
-
-    #[test]
-    fn test_client_is_not_self_signed() {
-        let client = client_cert();
-        let validator = CertificateValidator::new(vec![]);
-        assert!(!validator.is_self_signed(&client));
-    }
-
-    #[test]
-    fn test_server_is_not_self_signed() {
-        let server = server_cert();
-        let validator = CertificateValidator::new(vec![]);
-        assert!(!validator.is_self_signed(&server));
+    fn test_is_self_issued() {
+        assert!(is_self_issued(&ca_cert()));
+        assert!(!is_self_issued(&client_cert()));
+        assert!(!is_self_issued(&server_cert()));
     }
 
     // --- is_trusted_root ---
@@ -2055,65 +1362,6 @@ mod tests {
         let client = client_cert();
         let validator = CertificateValidator::new(vec![ca]);
         assert!(!validator.is_trusted_root(&client));
-    }
-
-    // --- find_issuer ---
-
-    #[test]
-    fn test_find_issuer_for_client() {
-        let ca = ca_cert();
-        let client = client_cert();
-        let validator = CertificateValidator::new(vec![]);
-        let issuer = validator.find_issuer(&client, &[ca.clone()]);
-        assert!(issuer.is_some());
-    }
-
-    #[test]
-    fn test_find_issuer_not_found() {
-        let rfc_ca = testrfc7030_ca_cert();
-        let client = client_cert();
-        let validator = CertificateValidator::new(vec![]);
-        let issuer = validator.find_issuer(&client, &[rfc_ca]);
-        assert!(issuer.is_none());
-    }
-
-    // --- build_chain ---
-
-    #[test]
-    fn test_build_chain_client_to_ca() {
-        let ca = ca_cert();
-        let client = client_cert();
-        let validator = CertificateValidator::new(vec![ca.clone()]);
-        let chain = validator.build_chain(&client, &[ca]).unwrap();
-        // Client -> CA (2 certs)
-        assert_eq!(chain.len(), 2);
-    }
-
-    #[test]
-    fn test_build_chain_server_to_ca() {
-        let ca = ca_cert();
-        let server = server_cert();
-        let validator = CertificateValidator::new(vec![ca.clone()]);
-        let chain = validator.build_chain(&server, &[ca]).unwrap();
-        assert_eq!(chain.len(), 2);
-    }
-
-    #[test]
-    fn test_build_chain_self_signed_ca() {
-        let ca = ca_cert();
-        let validator = CertificateValidator::new(vec![ca.clone()]);
-        let chain = validator.build_chain(&ca, &[]).unwrap();
-        // Self-signed CA is just 1 cert
-        assert_eq!(chain.len(), 1);
-    }
-
-    #[test]
-    fn test_build_chain_no_issuer_found() {
-        let client = client_cert();
-        // No trust anchors or intermediates that can issue for this client
-        let validator = CertificateValidator::new(vec![]);
-        let result = validator.build_chain(&client, &[]);
-        assert!(result.is_err());
     }
 
     // --- validate (full chain validation) ---
@@ -2191,6 +1439,9 @@ mod tests {
                 let result = validate_against(ca, &load_cert_from_pem(leaf));
                 let supported = cfg!(not(feature = "fips")) || hash == fips_hash;
                 assert_eq!(result.is_valid, supported, "errors: {:?}", result.errors);
+                // The pair is refused as such, before the key is used.
+                let is_unsupported = result.errors.concat().contains("Unsupported");
+                assert_eq!(is_unsupported, !supported, "errors: {:?}", result.errors);
             }
         }
     }
@@ -2395,6 +1646,75 @@ mod tests {
         );
     }
 
+    // --- PathState ---
+
+    /// A self-issued CA in the middle of a path. This tests the state alone, without the
+    /// signatures.
+    #[test]
+    fn test_path_length_does_not_count_self_issued_cas() {
+        let cert = |name: &str| {
+            let root = env!("CARGO_MANIFEST_DIR");
+            let path = format!("{root}/tests/fixtures/checks/p256/{name}.pem");
+            load_cert_from_pem(&std::fs::read(path).unwrap())
+        };
+        let mut work = Work::with_units(0);
+        let mut state = PathState::new(&ValidationConfig::default(), 4, &mut work);
+        let mut errors = vec![];
+        state.descend(3, &cert("path0"), Some(0), &mut errors);
+        state.descend(2, &cert("path0-self"), None, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        state.descend(1, &cert("path0-sub"), None, &mut errors);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("Certificate 1 exceeds the path length"));
+    }
+
+    // --- check_path ---
+
+    /// Every certificate that decodes after a change of one byte goes through the checks,
+    /// without the signature that would stop it before.
+    #[test]
+    fn test_check_path_does_not_panic_on_changed_certificates() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let read = |name: &str| {
+            let path = format!("{root}/tests/fixtures/checks/p256/{name}.pem");
+            let (_, der) = der::pem::decode_vec(&std::fs::read(path).unwrap()).unwrap();
+            der
+        };
+        let decode = |der: &[u8]| <Certificate as der::Decode>::from_der(der);
+        let validator = CertificateValidator::new(vec![]);
+        let anchor = decode(&read("root")).unwrap();
+        let mut checked = 0;
+        for (ca, leaf) in [
+            ("nc-dns", "nc-dns-in"),
+            ("nc-email", "nc-email-in"),
+            ("nc-uri", "nc-uri-in"),
+            ("nc-dn", "nc-dn-in"),
+            ("nc-ip", "nc-ip-in"),
+            ("nc-upn", "nc-upn-with"),
+            ("inhibit-map1-map", "plain-critical"),
+            ("inhibit-any0", "plain-qualifier"),
+        ] {
+            let (ca, leaf) = (read(ca), read(leaf));
+            let good = [&leaf, &ca].map(|der| decode(der).unwrap());
+            for (changed, der) in [&leaf, &ca].into_iter().enumerate() {
+                for (at, mask) in (0..der.len()).flat_map(|at| [0x01, 0x80, 0xff].map(|m| (at, m)))
+                {
+                    let mut der = der.clone();
+                    der[at] ^= mask;
+                    let Ok(cert) = decode(&der) else { continue };
+                    let mut chain = good.to_vec();
+                    chain[changed] = cert;
+                    chain.push(anchor.clone());
+                    let mut work = Work::new();
+                    let (mut errors, mut warnings) = (vec![], vec![]);
+                    validator.check_path(&chain, &mut work, &mut errors, &mut warnings);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 5000, "{checked}");
+    }
+
     // --- check_basic_constraints ---
 
     #[test]
@@ -2506,146 +1826,5 @@ mod tests {
     fn test_is_ca_certificate_true_for_rfc7030_ca() {
         let rfc_ca = testrfc7030_ca_cert();
         assert!(is_ca_certificate(&rfc_ca));
-    }
-
-    // --- URI constraint edge cases ---
-
-    #[test]
-    fn test_uri_constraint_no_scheme() {
-        let validator = CertificateValidator::new(vec![]);
-        // URI without a recognized scheme uses the full string as-is (no host extraction),
-        // so "example.com/path" does not match constraint "example.com"
-        assert!(!validator.uri_matches_constraint("example.com/path", "example.com"));
-        // But an exact bare domain does match
-        assert!(validator.uri_matches_constraint("example.com", "example.com"));
-        assert!(!validator.uri_matches_constraint("other.com", "example.com"));
-    }
-
-    // --- DNS constraint edge cases ---
-
-    #[test]
-    fn test_dns_constraint_prevents_partial_label_match() {
-        let validator = CertificateValidator::new(vec![]);
-        // "evilexample.com" should NOT match constraint "example.com"
-        assert!(!validator.dns_matches_constraint("evilexample.com", "example.com"));
-        // But "sub.example.com" should
-        assert!(validator.dns_matches_constraint("sub.example.com", "example.com"));
-    }
-
-    #[test]
-    fn test_dns_constraint_dot_prefix_prevents_partial_label() {
-        let validator = CertificateValidator::new(vec![]);
-        // ".example.com" should not match "evilexample.com"
-        assert!(!validator.dns_matches_constraint("evilexample.com", ".example.com"));
-        // But it should match "sub.example.com"
-        assert!(validator.dns_matches_constraint("sub.example.com", ".example.com"));
-        // And the bare domain itself
-        assert!(validator.dns_matches_constraint("example.com", ".example.com"));
-    }
-
-    // --- TLV parsing edge cases ---
-
-    #[test]
-    fn test_parse_tlv_two_byte_length() {
-        let validator = CertificateValidator::new(vec![]);
-        // 0x82 length encoding: 2-byte length
-        let mut data = vec![0x30, 0x82, 0x01, 0x00]; // tag=SEQUENCE, len=256
-        data.extend(vec![0xAA; 256]);
-        let (len, value) = validator.parse_tlv(&data).unwrap();
-        assert_eq!(len, 256);
-        assert_eq!(value.len(), 256);
-    }
-
-    #[test]
-    fn test_parse_tlv_truncated_value() {
-        let validator = CertificateValidator::new(vec![]);
-        // Claims length 10 but only 2 bytes of value
-        let data = [0x02, 0x0A, 0x01, 0x02];
-        let result = validator.parse_tlv(&data);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_tlv_unsupported_length_encoding() {
-        let validator = CertificateValidator::new(vec![]);
-        // 0x83 = 3-byte length encoding (unsupported)
-        let data = [0x30, 0x83, 0x00, 0x00, 0x01];
-        let result = validator.parse_tlv(&data);
-        assert!(result.is_err());
-    }
-
-    // --- parse_policy_constraints ---
-
-    #[test]
-    fn test_parse_policy_constraints_empty_sequence() {
-        let validator = CertificateValidator::new(vec![]);
-        // Empty SEQUENCE
-        let bytes = [0x30, 0x00];
-        let mut require = None;
-        let mut inhibit = None;
-        let result = validator.parse_policy_constraints(&bytes, &mut require, &mut inhibit);
-        assert!(result.is_ok());
-        assert!(require.is_none());
-        assert!(inhibit.is_none());
-    }
-
-    #[test]
-    fn test_parse_policy_constraints_require_explicit() {
-        let validator = CertificateValidator::new(vec![]);
-        // SEQUENCE { [0] INTEGER 2 }
-        let bytes = [0x30, 0x03, 0x80, 0x01, 0x02];
-        let mut require = None;
-        let mut inhibit = None;
-        let result = validator.parse_policy_constraints(&bytes, &mut require, &mut inhibit);
-        assert!(result.is_ok());
-        assert_eq!(require, Some(2));
-        assert!(inhibit.is_none());
-    }
-
-    #[test]
-    fn test_parse_policy_constraints_inhibit_mapping() {
-        let validator = CertificateValidator::new(vec![]);
-        // SEQUENCE { [1] INTEGER 3 }
-        let bytes = [0x30, 0x03, 0x81, 0x01, 0x03];
-        let mut require = None;
-        let mut inhibit = None;
-        let result = validator.parse_policy_constraints(&bytes, &mut require, &mut inhibit);
-        assert!(result.is_ok());
-        assert!(require.is_none());
-        assert_eq!(inhibit, Some(3));
-    }
-
-    #[test]
-    fn test_parse_policy_constraints_both() {
-        let validator = CertificateValidator::new(vec![]);
-        // SEQUENCE { [0] INTEGER 1, [1] INTEGER 5 }
-        let bytes = [0x30, 0x06, 0x80, 0x01, 0x01, 0x81, 0x01, 0x05];
-        let mut require = None;
-        let mut inhibit = None;
-        let result = validator.parse_policy_constraints(&bytes, &mut require, &mut inhibit);
-        assert!(result.is_ok());
-        assert_eq!(require, Some(1));
-        assert_eq!(inhibit, Some(5));
-    }
-
-    #[test]
-    fn test_parse_policy_constraints_invalid_not_sequence() {
-        let validator = CertificateValidator::new(vec![]);
-        // Not a SEQUENCE (tag 0x02 = INTEGER)
-        let bytes = [0x02, 0x01, 0x00];
-        let mut require = None;
-        let mut inhibit = None;
-        let result = validator.parse_policy_constraints(&bytes, &mut require, &mut inhibit);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_policy_constraints_empty_input() {
-        let validator = CertificateValidator::new(vec![]);
-        let bytes: [u8; 0] = [];
-        let mut require = None;
-        let mut inhibit = None;
-        let result = validator.parse_policy_constraints(&bytes, &mut require, &mut inhibit);
-        assert!(result.is_err());
     }
 }

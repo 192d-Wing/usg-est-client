@@ -200,6 +200,8 @@ All tests assume the standard test environment defined in [penetration-testing-r
 
 **Description**: Verify EST Client checks Certificate Revocation Lists (CRL).
 
+**Note (2026-12-28)**: The TLS connection of the client does not check CRLs, so expect the first result below. The library checks CRLs with `RevocationChecker`, for certificates that the application passes to it.
+
 **Prerequisites**:
 - EST server with revoked certificate
 - CRL accessible from client
@@ -231,6 +233,8 @@ All tests assume the standard test environment defined in [penetration-testing-r
 **CWE**: CWE-299 (Improper Check for Certificate Revocation)
 
 **Description**: Verify EST Client checks OCSP (Online Certificate Status Protocol).
+
+**Note (2026-12-28)**: Not applicable. OCSP is not supported, and the client sends no OCSP request.
 
 **Prerequisites**:
 - EST server certificate with OCSP responder URL
@@ -1289,6 +1293,8 @@ All tests assume the standard test environment defined in [penetration-testing-r
 **CWE**: CWE-299 (Improper Check for Certificate Revocation)
 
 **Description**: Verify client stops using revoked certificates.
+
+**Note (2026-12-28)**: The enrollment client does not check the revocation of its own certificate. The library has a CRL check that an application can call; OCSP is not supported.
 
 **Prerequisites**:
 - EST Client with enrolled certificate

@@ -219,7 +219,7 @@ let guard = SHARED_STATE.lock().unwrap();
 
 **Strategy A (Propagate):**
 - `src/validation.rs` - Trust anchor cache
-- `src/revocation.rs` - CRL/OCSP cache
+- `src/revocation.rs` - CRL cache
 - `src/config.rs` - Runtime configuration
 
 **Strategy B (Recover):**

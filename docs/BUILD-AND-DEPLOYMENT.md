@@ -175,7 +175,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 | `pkcs11` | PKCS#11 provider | No | pkcs11, cryptoki |
 | `renewal` | Automatic certificate renewal | No | - |
 | `validation` | Certificate chain validation | No | - |
-| `revocation` | CRL/OCSP support | No | - |
+| `revocation` | CRL checking (no OCSP) | No | - |
 | `metrics` | Metrics collection | No | - |
 | `metrics-prometheus` | Prometheus exporter | No | prometheus |
 | `enveloped` | CMS EnvelopedData decryption | No | cms |

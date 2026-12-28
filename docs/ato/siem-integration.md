@@ -206,11 +206,11 @@ The EST Client generates audit events in the following categories:
 | VAL-4010 | Revocation Check Success | Certificate revocation check passed | INFO |
 | VAL-4011 | Revocation Check Failure | Certificate revocation check failed | ERROR |
 | VAL-4012 | Certificate Revoked | Certificate is revoked | CRITICAL |
-| VAL-4020 | OCSP Request | OCSP revocation check initiated | DEBUG |
-| VAL-4021 | OCSP Response Good | OCSP: Certificate is valid | INFO |
-| VAL-4022 | OCSP Response Revoked | OCSP: Certificate is revoked | CRITICAL |
 | VAL-4030 | CRL Download | CRL download initiated | DEBUG |
 | VAL-4031 | CRL Validation Success | CRL signature validated | INFO |
+
+There are no OCSP events, because OCSP is not supported. A revocation check runs only if the
+application calls `RevocationChecker`.
 
 **Example Event (JSON):**
 ```json

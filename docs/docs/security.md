@@ -14,7 +14,8 @@ EST (Enrollment over Secure Transport) is designed to provide secure certificate
 
 RFC 7030 requires TLS 1.1 or later. `EstClient` and `build_rustls_config()` are stricter
 and offer TLS 1.3 only. An EST server that supports nothing newer than TLS 1.2 is refused
-in the handshake, and no setting allows an older version.
+in the handshake, and no setting allows an older version. The same holds for `BootstrapClient`
+and for CRL downloads from `https` servers.
 
 ### Certificate Validation
 
@@ -155,6 +156,18 @@ let config = EstClientConfig::builder()
     .trust_explicit(ca_certs.to_pem_vec()?)
     .build()?;
 ```
+
+### Limits of `BootstrapClient`
+
+`BootstrapClient` verifies no server certificate; the fingerprints decide. It returns an error if
+
+- the server of an `https` URL does not support TLS 1.3
+- the whole response takes longer than 30 seconds, or is larger than 1 MiB
+- the server redirects from `https` to `http`, or more than 10 times
+- the server URL has a user name or password
+- with the `fips` feature, the TLS provider of the process is not in FIPS mode
+
+Use an `https` URL. An `http` URL is accepted, but then the connection has no TLS at all.
 
 ### Bootstrap Threats
 
@@ -493,7 +506,7 @@ Before deploying PKCS#11 HSM integration:
 
 ## Certificate Path Validation (RFC 5280)
 
-The `validation` feature provides comprehensive RFC 5280 certificate path validation for issued certificates, including name constraints, policy constraints, and signature verification.
+The `validation` feature validates certificate chains by the rules of RFC 5280 Section 6: signatures, validity dates, path length, key usage of CAs, critical extensions, name constraints and policies. What it does not check, and its limits, are listed [below](#what-is-not-checked).
 
 ### Enabling Validation
 
@@ -506,8 +519,7 @@ let trust_anchors: Vec<Certificate> = load_ca_certificates()?;
 
 // Create validation configuration
 let validation_config = CertificateValidationConfig::new(trust_anchors)
-    .max_chain_length(5)
-    .disable_name_constraints();  // Optional: relax name constraint checking
+    .max_chain_length(5);
 
 // Configure EST client with validation
 let config = EstClientConfig::builder()
@@ -522,6 +534,13 @@ let response = client.simple_enroll(&csr_der).await?;
 // If validation fails, this returns an error
 ```
 
+- The check applies to `simple_enroll()`, `simple_reenroll()` and their `_v2` forms, not to
+  `server_keygen()` and `full_cmc()`. Without `validation_config` nothing is validated.
+- `EstClient` passes **no intermediate certificates** to the validator, not even those that the
+  server sends. Configure the CA that issues your certificates as a trust anchor. For the
+  same reason `EstClient` does not follow a key rollover, see [Trust Anchors](#trust-anchors).
+- `EstClient` writes the warnings of the validator to the log at level `warn`.
+
 ### Standalone Validation
 
 For manual certificate chain validation:
@@ -532,7 +551,7 @@ use usg_est_client::validation::{CertificateValidator, ValidationConfig};
 // Create validator
 let config = ValidationConfig {
     max_chain_length: 10,
-    check_revocation: false,
+    check_revocation: false,  // `true` checks nothing, it only adds a warning
     enforce_name_constraints: true,
     enforce_policy_constraints: true,
     allow_expired: false,
@@ -553,27 +572,77 @@ if result.is_valid {
 }
 ```
 
+`validate()` returns `Ok` also for a certificate that it refuses. Always check `is_valid`, and log
+`warnings`.
+
+### What Is Not Checked
+
+- **Revocation.** `ValidationConfig::check_revocation` only adds a warning, and the result stays
+  valid. Use the [`revocation` feature](#certificate-revocation), after the chain is validated.
+- **Purpose.** The extended key usage is not compared with a purpose. If the extension is
+  critical there is a warning; if it is not, there is none. Check the purpose yourself.
+- **Expected name.** Whether the subject alternative name is the one that you asked for.
+- **Certain policies.** You cannot require a policy, and the valid policies are not returned.
+
+### Validation Limits
+
+One validation has a fixed amount of work, because the certificates can come from a peer. What
+needs more is refused, never accepted:
+
+| Limit | Value |
+|-------|-------|
+| Certificates in a chain, end entity and anchor included | `max_chain_length`, 10 by default |
+| Signature checks in one validation | 100 |
+| Work for reading certificates and comparing names | Fixed budget. A chain of more than about 1.7 MB is over it, and so are more than about 8 MB of anchors and intermediates, or a certificate with 1000 names below 700 name constraints |
+
+**Only `max_chain_length` can be changed; no setting raises the other two.** The error says which
+limit was reached. Some hundred intermediates, names and name constraints are far below them.
+
+### Path Length, Key Usage and Critical Extensions
+
+- Every CA in the chain, the anchor included, needs basic constraints with the CA flag. If it
+  has a key usage extension, that must include `keyCertSign`.
+- `pathLenConstraint` limits the number of CAs below a CA. Self-issued CAs do not count. A value
+  over 255 is refused.
+- A certificate below the anchor is refused if it has two extensions of the same type, or a
+  critical extension that the validator does not process. It processes basic constraints, key
+  usage, subject alternative name, name constraints, certificate policies, policy constraints,
+  policy mappings and inhibit anyPolicy. A critical extended key usage gives a warning.
+  Everything else that is critical is refused, for example critical CRL distribution points.
+- With `enforce_name_constraints` or `enforce_policy_constraints` switched off, the critical
+  extensions of that check give a warning.
+
 ### Name Constraints (RFC 5280 Section 4.2.1.10)
 
-Name constraints restrict the namespace within which all subject names in subsequent certificates must be located.
+Name constraints restrict the names in all certificates below a CA.
 
-**Supported Name Types:**
+**Compared Names:**
 
 | Type | Example Constraint | Matches |
 |------|-------------------|---------|
-| DNS | `.example.com` | `sub.example.com`, `deep.sub.example.com` |
 | DNS | `example.com` | `example.com`, `sub.example.com` |
-| Email | `example.com` | `user@example.com` |
-| Email | `.example.com` | `user@sub.example.com` |
-| URI | `.example.com` | `https://sub.example.com/` |
-| Directory Name | DER bytes | Subtree matching |
+| DNS | `.example.com` | `sub.example.com`, `deep.sub.example.com`, not `example.com` |
+| Email | `user@example.com` | That mailbox only |
+| Email | `example.com` | `user@example.com`, not `user@sub.example.com` |
+| Email | `.example.com` | `user@sub.example.com`, not `user@example.com` |
+| URI | `example.com` | `https://example.com/`, not `https://sub.example.com/` |
+| URI | `.example.com` | `https://sub.example.com/`, not `https://example.com/` |
+| Directory name | `O=Example, C=US` | Names that start with these parts, from the country down |
+| IP address | `10.1.0.0/16` | IPv4 or IPv6 addresses in the range |
 
 **How It Works:**
 
-1. Name constraints are accumulated from CA certificates
-2. Both permitted and excluded subtrees are tracked
-3. Exclusions take precedence over permissions (RFC 5280)
-4. End-entity subjects and SANs are checked against constraints
+1. The constraints of each CA, the anchor included, apply to every certificate below it.
+   Self-issued CAs are left out, the end entity never
+2. A name must be in a permitted subtree of **every** CA that permits names of its type, and in no
+   excluded subtree
+3. The subject counts as a directory name, and an email address in it as an email address. The
+   common name is not compared with DNS constraints
+4. What cannot be decided is refused: a URI without a host name, a malformed name, a wildcard that
+   can cover an excluded host, or a host over 253 characters. An excluded `.example.com` also
+   refuses `example.com` as a DNS name
+5. A constraint for another type, such as a user principal name (UPN), refuses the certificates
+   that have a name of this type, and no others
 
 **Example: CA with Name Constraints**
 
@@ -584,18 +653,31 @@ CA Certificate with nameConstraints:
 
 Valid end-entity:     server.example.com      ✅
 Valid end-entity:     deep.sub.example.com    ✅
+Invalid end-entity:   example.com             ❌
 Invalid end-entity:   server.otherdomain.com  ❌
 Invalid end-entity:   server.bad.example.com  ❌
 ```
 
 ### Policy Constraints (RFC 5280 Section 4.2.1.11)
 
-Policy constraints limit the certification path validation based on certificate policies.
+The chain is processed from the anchor to the end entity.
 
-**Constraint Types:**
+**Processed Extensions:**
 
-1. **requireExplicitPolicy**: After N certificates, explicit policy required
-2. **inhibitPolicyMapping**: After N certificates, policy mapping prohibited
+1. **requireExplicitPolicy**: After N certificates, an explicit policy is required. Then the
+   certificates below the anchor must have a valid policy in common
+2. **inhibitPolicyMapping**: After N certificates, policies are no longer mapped
+3. **policyMappings**: A policy of the CA is replaced by the one that it is mapped to
+4. **inhibitAnyPolicy**: After N certificates, `anyPolicy` matches nothing
+
+**What to know:**
+
+- If no certificate in the chain requires an explicit policy, any policies or none are accepted.
+- The **constraints** of a trust anchor bind the certificates below it. The **policies** that the
+  anchor lists are no limit for them. In `EstClient` the issuing CA is always the anchor, so
+  the policies of a certificate are not compared with those of its CA. If you need a certain
+  policy, check the end entity yourself.
+- A malformed or empty policy extension is refused.
 
 ```rust
 // Policy constraints are checked automatically when enabled
@@ -620,40 +702,45 @@ The validation module verifies certificate signatures in the chain:
 | ECDSA with SHA-384 | 1.2.840.10045.4.3.3 |
 | ECDSA with SHA-512 | 1.2.840.10045.4.3.4 |
 
-- RSA means PKCS#1 v1.5. The key needs at least 1024 bits, or 2048 bits with the `fips`
-  feature. RSA-PSS is not supported.
+- RSA means PKCS#1 v1.5 with a key of the type `rsaEncryption`. The key needs at least 1024 bits,
+  or 2048 bits with the `fips` feature. RSA-PSS is not supported.
 - ECDSA works on P-256 and P-384 with each of the three hashes. With the `fips` feature only
   P-256 with SHA-256 and P-384 with SHA-384 are accepted.
 - Every other algorithm, curve or key type is an error.
+- The signature algorithm outside the signed part must equal the one inside, parameters included.
 
 ### Trust Anchors
 
 A chain ends only at a certificate that is **identical** to a configured trust anchor. The
 same name or the same key is not enough.
 
-- Anchors are searched before the intermediates that you pass to `validate()`.
+- Every CA certificate with the issuer's name is tried if its key verifies the signature, the
+  anchors before the intermediates that you pass to `validate()`. The first chain that passes
+  every check is the result.
 - An anchor need not be self-signed: a configured intermediate CA ends the chain.
-- A self-issued certificate (subject equals issuer) that is not an anchor is refused.
+- A self-signed certificate that is not an anchor is refused.
+- Issuer names match without regard to case, spaces and string type if they are ASCII. **Names with
+  other characters are compared byte for byte**, without the string preparation of RFC 5280
+  Section 7.1. If a CA encodes such a name in two ways, no chain is found.
 
 This matters when a CA renews its certificate:
 
 | Change at the CA | What to configure |
 |------------------|-------------------|
 | The root is issued again with the same key | Certificates below it still validate through the old anchor until that expires. The new root certificate itself is accepted only once it is an anchor. Replace the anchor |
-| The root gets a new key under the same name | Replace the anchor when the certificates in use come from the new key. Key rollover certificates (RFC 5280 Section 6.1) are not followed |
-| A sub-CA that is configured as an anchor gets a new key under the same name | Replace the anchor. The old one is found first, and the chain is refused even if the new sub-CA certificate is among the intermediates |
+| The root gets a new key under the same name | Add the new root as an anchor; the old and the new one can be in the same validator. Or keep the old anchor and pass the new key, signed with the old one, as an intermediate (RFC 7030 Section 4.1.3, `NewWithOld`) |
+| A sub-CA that is configured as an anchor gets a new key under the same name | Add the new certificate as an anchor. Or configure the root as the anchor and pass the sub-CA certificates as intermediates |
 
-Only one path is tried: if several certificates have the issuer's name, the first one counts.
-With two anchors of the same name, only the first is used, so do not keep the old and the new
-one in the same validator.
+`CertificateValidator` uses the certificates that you pass as intermediates. **`EstClient` passes
+none**: after a change of the key, add the new CA certificate to the anchors in its
+`validation_config`.
 
 ### Validation Benefits
 
 ✅ **Security:**
-- Ensures issued certificates chain to trusted roots
+- Refuses certificates that do not chain to a trust anchor
 - Validates certificate not expired
 - Enforces CA name constraints
-- Prevents certificate spoofing
 
 ✅ **Early Detection:**
 - Catches misconfigured CAs
@@ -661,7 +748,7 @@ one in the same validator.
 - Identifies policy violations
 
 ✅ **Compliance:**
-- Implements RFC 5280 path validation algorithm
+- Follows RFC 5280 Section 6, within the [limits](#validation-limits) above
 - Supports enterprise PKI constraints
 - Enables trust hierarchy enforcement
 
@@ -672,8 +759,8 @@ For testing, you may need to disable some checks:
 ```rust
 let test_config = CertificateValidationConfig::new(trust_anchors)
     .allow_expired()                  // For testing with expired certs
-    .disable_name_constraints()       // If test certs lack constraints
-    .disable_policy_constraints();    // If test certs lack policies
+    .disable_name_constraints()       // If test certs violate the constraints of their CA
+    .disable_policy_constraints();    // If test certs lack a required policy
 ```
 
 ### Validation Example
@@ -877,7 +964,9 @@ For Common Criteria evaluation:
 
 ## Certificate Revocation
 
-Certificate revocation is essential for invalidating certificates before their natural expiration date. This library checks CRLs (Certificate Revocation Lists). Its OCSP (Online Certificate Status Protocol) support is not complete: an OCSP check ends as `Unknown`. The full description is in the [revocation guide](revocation-guide.md).
+Certificate revocation is essential for invalidating certificates before their natural expiration date. This library checks CRLs (Certificate Revocation Lists). OCSP (Online Certificate Status Protocol) is not supported. The full description is in the [revocation guide](revocation-guide.md).
+
+**The check runs only where your code calls it.** The TLS connections of `EstClient` and `BootstrapClient` do not check whether the server certificate is revoked, `EstClient` does not check issued certificates, and `est-enroll` has no revocation check. Validate a certificate before you check its revocation: `RevocationChecker` verifies neither the certificate nor its issuer.
 
 ### Revocation Overview
 
@@ -889,7 +978,6 @@ use usg_est_client::revocation::{RevocationChecker, RevocationConfig};
 // Create revocation checker
 let config = RevocationConfig::builder()
     .enable_crl(true)
-    .enable_ocsp(false)  // Not complete
     .crl_cache_duration(Duration::from_secs(3600))
     .build();
 
@@ -916,7 +1004,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configure for CRL-only checking
     let config = RevocationConfig::builder()
         .enable_crl(true)
-        .enable_ocsp(false)
         .crl_cache_duration(Duration::from_secs(3600))  // 1 hour cache
         .build();
 
@@ -935,7 +1022,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Certificate is REVOKED!");
         }
         result if result.status == RevocationStatus::Unknown => {
-            println!("Revocation status unknown (CRL unavailable, refused or partitioned)");
+            // Unavailable, refused or partitioned CRLs: the reasons are in the result
+            println!("Revocation status unknown: {}", result.errors.join("; "));
         }
         _ => {}
     }
@@ -946,12 +1034,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #### Example 2: OCSP
 
-OCSP-only checking is not useful at present, because the check ends as `Unknown`. Use CRLs.
+OCSP is not supported. With `.enable_ocsp(true)` every check is an error. Use CRLs.
 
-#### Example 3: CRL and OCSP Together
+#### Example 3: Allowed CRL Servers
 
-With both enabled, CRLs are checked first and OCSP second. OCSP adds nothing to the result
-until its support is complete, so `.enable_ocsp(false)` only saves a request.
+```rust
+// CRLs are downloaded from these hosts only. Redirects need an entry for each host.
+let config = RevocationConfig::builder()
+    .allowed_hosts(["crl.example.mil", "10.0.0.5"])
+    .build();
+```
 
 #### Example 4: DoD PKI Validation with Revocation
 
@@ -965,13 +1057,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load DoD CA certificates
     let dod_roots = load_dod_root_certificates()?;
 
-    // Configure revocation checking
+    // Configure revocation checking. Only CRLs are read, OCSP is not supported.
     let revocation_config = RevocationConfig::builder()
         .enable_crl(true)
-        .enable_ocsp(true)
         .crl_cache_duration(Duration::from_secs(3600))
-        .ocsp_timeout(Duration::from_secs(10))
-        .fail_on_unknown(false)  // Soft-fail for availability
+        .ocsp_timeout(Duration::from_secs(5))  // Limit for each CRL download
         .build();
 
     let revocation_checker = RevocationChecker::new(revocation_config);
@@ -1018,7 +1108,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Hard-fail configuration: reject certificates if status unknown
     let config = RevocationConfig::builder()
         .enable_crl(true)
-        .enable_ocsp(false)      // Not complete
         .fail_on_unknown(true)   // Reject if revocation status cannot be determined
         .ocsp_timeout(Duration::from_secs(5))
         .crl_cache_duration(Duration::from_secs(1800))
@@ -1109,7 +1198,9 @@ fn load_dod_root_certificates() -> Result<Vec<x509_cert::Certificate>, Box<dyn s
 #### CRL Distribution Points
 
 CRLs are referenced in certificates via the CRL Distribution Points extension (OID 2.5.29.31).
-The library reads the URLs from the certificate and tries them in order.
+The library reads the URLs from the certificate and tries them in order, at most 8 different ones.
+Somebody else chooses these URLs, so there are limits for the servers and redirects: see
+[Download Limits](revocation-guide.md#download-limits).
 
 #### CRL Caching
 
@@ -1132,17 +1223,19 @@ let config = RevocationConfig::builder()
 #### What Is Checked
 
 The library checks each CRL before use and refuses it if one of these fails: signature of the
-issuer, issuer name, `cRLSign` in the key usage of the issuer, `thisUpdate`, `nextUpdate`
-(which must be present), and unknown critical extensions. Keep the system clock correct: no
-tolerance is applied.
+issuer, the same signature algorithm inside and outside the signed part, issuer name, `cRLSign` in
+the key usage of the issuer, `thisUpdate`, `nextUpdate` (which must be present), and unknown
+critical extensions. Keep the system clock correct: no tolerance is applied.
 
 #### CRL Limitations
 
 - **Partitioned CRLs**: a listed certificate is `Revoked`, an unlisted one is never `Valid`
   through such a CRL. If a CA publishes only partitioned CRLs, unlisted certificates stay
-  `Unknown`
-- **Not supported**: delta CRLs, indirect CRLs, CRLs without `nextUpdate`, CRLs over 64 MiB.
-  They are refused and count as no answer
+  `Unknown`. The same holds for a CRL from a distribution point that is for some reasons only
+- **Not supported**: delta CRLs, indirect CRLs, CRLs for attribute certificates only, CRLs without
+  `nextUpdate`, CRLs over 64 MiB. They are refused and count as no answer
+- **Servers**: an `https` CRL server needs TLS 1.3. Loopback and link-local addresses are refused,
+  private ones are allowed. `allowed_hosts` limits the servers to a list
 - **Freshness**: Only as current as the last download
 - **Memory**: `crl_cache_max_entries` counts CRLs, not bytes. Set it to the number of CAs in use
 
@@ -1150,21 +1243,9 @@ See [CRL Limits](revocation-guide.md#crl-limits) for the full table.
 
 ### OCSP (Online Certificate Status Protocol)
 
-OCSP support is not complete. The library builds a request, sends it and reads at most 100 KiB
-of the response, but the check ends as `Unknown`, whatever the responder answers. Do not rely
-on OCSP to detect a revoked certificate: use CRLs. `RevocationConfig` enables OCSP by default;
-`.enable_ocsp(false)` avoids the request.
-
-#### OCSP Stapling
-
-OCSP Stapling (TLS Certificate Status Request extension) improves privacy and performance:
-
-- Server caches OCSP response
-- Server includes ("staples") response in TLS handshake
-- Client doesn't need to contact OCSP responder
-- Reduces latency and improves privacy
-
-**Note:** OCSP Stapling is handled at the TLS layer and is transparent to the EST client.
+OCSP is not supported, and the library sends no OCSP request. `RevocationConfig::enable_ocsp` is
+off by default; with `true` every check returns an error. A certificate that names only an OCSP
+responder has the status `Unknown`.
 
 ### Revocation Strategy
 
@@ -1201,24 +1282,23 @@ If every CA in use publishes a complete CRL that is within the limits above:
 ```rust
 let config = RevocationConfig::builder()
     .enable_crl(true)
-    .enable_ocsp(false)      // Not complete
     .fail_on_unknown(true)   // Hard-fail: reject unknown status
     .crl_cache_duration(Duration::from_secs(3600))
     .build();
 ```
 
 If a CA publishes only partitioned CRLs, use `.fail_on_unknown(false)`, refuse `Revoked`, and
-log and alert on `Unknown`.
+log and alert on `Unknown`. `fail_on_unknown` is off by default.
 
-**Checking Order:** CRL first, then OCSP if enabled, then `Unknown` or an error, depending on
-`fail_on_unknown`.
+**Checking Order:** The CRL URLs in the order of the certificate. If none gives an answer, `Unknown`
+or an error, depending on `fail_on_unknown`.
 
 Monitor revocation check failures and have fallback procedures for legitimate outages.
 
 ### Implementation Status
 
 CRL checking is implemented for RSA and ECDSA signatures, with the limits above. OCSP is not
-complete. Details and the tests are in [Revocation Implementation Status](revocation_status.md).
+supported. Details and the tests are in [Revocation Implementation Status](revocation_status.md).
 
 ### Monitoring and Alerting
 
@@ -1230,14 +1310,14 @@ metrics.increment("revocation_checks_total");
 metrics.increment(format!("revocation_status_{}", status));  // good/revoked/unknown
 metrics.increment("revocation_crl_cache_hits");
 metrics.increment("revocation_crl_cache_misses");
-metrics.increment("revocation_ocsp_timeouts");
+metrics.increment("revocation_crl_timeouts");
 metrics.gauge("revocation_check_duration_ms", duration.as_millis() as f64);
 ```
 
 **Recommended Alerts:**
 
 - Revocation check failure rate > 5%
-- OCSP timeout rate > 10%
+- CRL download failure rate > 10%
 - CRL cache miss rate > 80% (may indicate cache issues)
 - Revoked certificate detected (critical alert)
 
@@ -1259,25 +1339,15 @@ async fn test_revoked_certificate_detected() {
 }
 ```
 
-#### Mock OCSP Responder
+#### Mock CRL Server
 
-For testing, use a local OCSP responder or wiremock:
+A CRL server on the same machine is refused by default. For a test with a local server, for example
+wiremock, allow its address:
 
 ```rust
-use wiremock::{MockServer, Mock, ResponseTemplate};
-
-#[tokio::test]
-async fn test_ocsp_revoked_response() {
-    let mock_server = MockServer::start().await;
-
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200)
-            .set_body_bytes(create_ocsp_revoked_response()))
-        .mount(&mock_server)
-        .await;
-
-    // Test with mock OCSP responder
-}
+let config = RevocationConfig::builder()
+    .allowed_hosts(["127.0.0.1"])
+    .build();
 ```
 
 ### Security Checklist for Revocation
@@ -1285,7 +1355,8 @@ async fn test_ocsp_revoked_response() {
 Before enabling revocation checking in production:
 
 - [ ] Type of CRL known for each CA: complete or partitioned
-- [ ] OCSP not relied on
+- [ ] No CA in use that offers OCSP only
+- [ ] CRL servers reachable within the [download limits](revocation-guide.md#download-limits), or `allowed_hosts` set
 - [ ] Timeouts configured appropriately
 - [ ] Hard-fail vs soft-fail policy decided
 - [ ] Monitoring and alerting configured
@@ -1297,8 +1368,6 @@ Before enabling revocation checking in production:
 ### RFC References
 
 - [RFC 5280](https://datatracker.ietf.org/doc/html/rfc5280) - X.509 PKI Certificate and CRL Profile (Section 5: CRLs)
-- [RFC 6960](https://datatracker.ietf.org/doc/html/rfc6960) - Online Certificate Status Protocol (OCSP)
-- [RFC 6961](https://datatracker.ietf.org/doc/html/rfc6961) - TLS Multiple Certificate Status Request Extension (OCSP Stapling)
 
 ---
 

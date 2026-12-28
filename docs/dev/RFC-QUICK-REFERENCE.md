@@ -323,7 +323,7 @@ let cert = client.get_ca_certs().await
 | `validation` | RFC 5280 validation | Chain validation |
 | `metrics` | Metrics collection | Monitoring |
 | `metrics-prometheus` | Prometheus export | Prometheus monitoring |
-| `revocation` | CRL/OCSP support | Revocation checking |
+| `revocation` | CRL checking (no OCSP) | Revocation checking |
 | `enveloped` | CMS decryption | Encrypted key transport |
 | `fips` | FIPS 140-2 mode | Federal compliance |
 

@@ -207,7 +207,10 @@ let config = EstClientConfig::builder()
 
 ### Bootstrap Mode
 
-For initial enrollment without pre-established trust, use bootstrap mode:
+For initial enrollment without pre-established trust, fetch the CA certificates with
+`BootstrapClient` and compare the fingerprints. The server needs TLS 1.3, has 30 seconds for a
+response of at most 1 MiB, and its URL must not contain a user name or password (see
+[Limits of `BootstrapClient`](security.md#limits-of-bootstrapclient)):
 
 ```rust
 use usg_est_client::bootstrap::BootstrapClient;
@@ -246,7 +249,8 @@ let client = EstClient::new(config).await?;
 
 `EstClient` and `build_rustls_config()` offer TLS 1.3 only. RFC 7030 allows TLS 1.1 or
 later, but a server that supports nothing newer than TLS 1.2 is refused in the
-handshake. There is no setting that allows an older version.
+handshake. There is no setting that allows an older version. The same holds for
+`BootstrapClient` and for CRL downloads from `https` servers.
 
 ### Cipher Suites
 

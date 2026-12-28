@@ -160,6 +160,10 @@ pub(crate) mod fips_crypto;
 // ECDSA signatures of CSRs, certificates and CRLs.
 mod ecdsa_verify;
 
+// Distinguished names of certificates and CRLs (RFC 5280 §7.1).
+#[cfg(any(feature = "validation", feature = "revocation"))]
+mod name_match;
+
 #[cfg(feature = "dod-pki")]
 pub mod dod;
 

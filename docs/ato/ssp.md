@@ -77,7 +77,7 @@ The EST Client Library is a Rust-based software library and Windows service that
 **Primary Functions:**
 1. Automated certificate enrollment from EST servers
 2. Automatic certificate renewal before expiration
-3. Certificate revocation checking (CRL/OCSP)
+3. Certificate revocation checking with CRLs (library function `RevocationChecker`, called by the application; OCSP is not supported)
 4. CAC/PIV smart card integration
 5. DoD PKI certificate chain validation
 6. FIPS 140-2 compliant cryptographic operations
@@ -92,7 +92,7 @@ The EST Client Library is a Rust-based software library and Windows service that
 **Network Architecture:**
 - Installed on Windows machines within DoD network
 - HTTPS connections to EST server (port 443)
-- OCSP/CRL connections for revocation checking (ports 80/443)
+- CRL downloads, if the application checks revocation (ports 80/443)
 - No inbound connections required
 
 **Deployment Model:**
@@ -208,7 +208,7 @@ The EST Client Library is a Rust-based software library and Windows service that
    - Receives issued certificate in PKCS#7 format
    - Validates certificate chain to DoD Root CA
    - Verifies certificate matches CSR public key
-   - Checks revocation status via OCSP/CRL
+   - Revocation is not checked here. CRL checking is a library function (`RevocationChecker`). The service does not call it
 
 7. **Certificate Installation**
    - Imports certificate to Windows Certificate Store
@@ -584,13 +584,12 @@ retention_days = 90
 **Implementation:**
 - TLS session authentication via server certificate validation
 - Server certificate must chain to trusted DoD Root CA
-- Certificate revocation checked via OCSP/CRL
-- No session resumption with invalid/revoked certificates
+- Revocation of the server certificate is not checked in the TLS connection
+- No session resumption with invalid certificates
 - Session renegotiation follows secure renegotiation (RFC 5746)
 
 **Implementation Location:**
 - Certificate validation: `src/dod/validation.rs`
-- Revocation checking: `src/revocation.rs`
 - TLS configuration: `src/tls.rs`
 
 **Responsibility:** System
@@ -717,9 +716,11 @@ retention_days = 90
 - X.509 structure parsing with error handling
 - Signature verification
 - Validity period checking
-- Basic constraints validation
-- Key usage validation
-- Revocation checking
+- Basic constraints and path length validation
+- Key usage of CAs (`keyCertSign`); critical extensions that are not processed are refused
+- Name constraints and certificate policies
+- Revocation checking with CRLs, if the application calls it
+- The purpose in the extended key usage is not checked
 
 **Network Input Validation:**
 - HTTP response validation (status codes, content-type)
@@ -779,10 +780,7 @@ min_tls_version = "1.2"
 min_key_size = 2048  # RSA
 min_ec_curve = "P-256"  # ECDSA
 
-# Revocation checking required
-[revocation]
-enabled = true
-require_valid = true
+# Revocation: the enrollment client does not check it, and there is no setting for it
 
 # Audit logging required
 [logging]
@@ -808,7 +806,7 @@ audit_enabled = true
   - `fips`: FIPS 140-2 mode (DoD required)
   - `dod-pki`: DoD PKI integration (DoD required)
   - `hsm`: Hardware Security Module support (optional)
-  - `revocation`: Revocation checking (DoD required)
+  - `revocation`: CRL checking, called by the application (DoD required)
   - `csr-gen`: CSR generation (required for enrollment)
 - No unnecessary network services
 - No remote management interface

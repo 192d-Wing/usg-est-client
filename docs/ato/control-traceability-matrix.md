@@ -30,17 +30,17 @@ This Control Traceability Matrix maps NIST SP 800-53 Rev 5 security controls to 
 | **AU-9** | Protection of Audit Information | ✅ Satisfied | Windows ACLs on log directory | ACL verification (PowerShell Get-Acl) | N/A |
 | **AU-12** | Audit Generation | ✅ Satisfied | `tracing` crate<br/>`src/auto_enroll/config.rs` (logging config) | Log samples, configuration | N/A |
 | **IA-2** | Identification and Authentication | ✅ Satisfied | `src/client.rs` (HTTP Basic Auth)<br/>`src/tls.rs` (TLS client cert) | Auth testing, enrollment logs | N/A |
-| **IA-5** | Authenticator Management | ✅ Satisfied | `src/auto_enroll/config.rs:322-348` (password resolution)<br/>`src/csr.rs` (key generation) | Password sources, NIST SP 800-22 tests | N/A |
+| **IA-5** | Authenticator Management | ✅ Satisfied | `src/auto_enroll/config.rs:322-348` (password resolution)<br/>`src/csr.rs` (key generation)<br/>`src/validation.rs`, `src/revocation.rs` (IA-5(2): certificate chains and CRLs, only for certificates that the application checks, or for issued certificates with `validation_config`) | Password sources, NIST SP 800-22 tests<br/>`tests/validation_checks_test.rs`, unit tests in `src/revocation.rs` | N/A |
 | **IA-8** | Identification (Non-Org Users) | ⚪ Not Applicable | N/A (organizational system only) | System architecture | N/A |
-| **SC-8** | Transmission Confidentiality | ✅ Satisfied | `src/tls.rs` (`EstClient` and `build_rustls_config()`: TLS 1.3 only)<br/>`src/fips/algorithms.rs` (cipher enforcement) | testssl.sh report (A+ rating) | N/A |
+| **SC-8** | Transmission Confidentiality | ✅ Satisfied | `src/tls.rs` (`EstClient`, `BootstrapClient`, `build_rustls_config()` and CRL downloads: TLS 1.3 only)<br/>`src/fips/algorithms.rs` (cipher enforcement) | testssl.sh report (A+ rating) | N/A |
 | **SC-12** | Cryptographic Key Management | ⚠️ Other than Satisfied | `src/csr.rs` (key generation)<br/>`src/hsm/software.rs` (key operations)<br/>File storage (temporary) | Key generation tests | SC-001 |
 | **SC-13** | Cryptographic Protection | ✅ Satisfied | `src/fips/mod.rs` (FIPS mode)<br/>`src/fips/algorithms.rs` (algorithm enforcement) | FIPS compliance tests | N/A |
-| **SC-23** | Session Authenticity | ✅ Satisfied | `src/dod/validation.rs` (cert validation)<br/>`src/revocation.rs` (OCSP/CRL) | Certificate validation tests | N/A |
+| **SC-23** | Session Authenticity | ✅ Satisfied | `src/dod/validation.rs` (cert validation) | Certificate validation tests | N/A |
 | **SC-28** | Protection at Rest | ⚠️ Other than Satisfied | Windows ACLs<br/>File-based key storage (temporary) | ACL verification | SC-002 |
 | **SI-2** | Flaw Remediation | ⚠️ Other than Satisfied | `.github/workflows/security.yml` (cargo audit)<br/>Dependency monitoring | CI/CD pipeline, audit results | SI-001 |
 | **SI-3** | Malicious Code Protection | ✅ Satisfied | Memory-safe language (Rust)<br/>`src/auto_enroll/config.rs` (input validation) | Static analysis (0 findings) | N/A |
 | **SI-7** | Software Integrity | ⚠️ Other than Satisfied | SHA-256 checksums<br/>Config validation: `src/auto_enroll/config.rs:85-136` | Checksum publication | SI-002 |
-| **SI-10** | Information Input Validation | ✅ Satisfied | `src/auto_enroll/config.rs` (config validation)<br/>`src/dod/validation.rs` (cert validation)<br/>`src/client.rs` (network validation) | Fuzzing results (0 crashes) | N/A |
+| **SI-10** | Information Input Validation | ✅ Satisfied | `src/auto_enroll/config.rs` (config validation)<br/>`src/dod/validation.rs` (cert validation)<br/>`src/client.rs` (network validation)<br/>`src/validation.rs` (names and extensions of certificates)<br/>`src/revocation/fetch.rs` (CRL URLs) | Fuzzing results (0 crashes)<br/>`tests/validation_checks_test.rs`, `tests/validation_limits_test.rs` | N/A |
 | **CM-2** | Baseline Configuration | ✅ Satisfied | `examples/config/default.toml`<br/>`examples/config/dod-hardened.toml` | Configuration templates | N/A |
 | **CM-6** | Configuration Settings | ✅ Satisfied | `src/auto_enroll/config.rs:85-136` (validation)<br/>`examples/config/dod-hardened.toml` | Validation tests | N/A |
 | **CM-7** | Least Functionality | ✅ Satisfied | `Cargo.toml` (feature flags)<br/>Build configuration | Feature flag analysis | N/A |
@@ -93,12 +93,13 @@ This Control Traceability Matrix maps NIST SP 800-53 Rev 5 security controls to 
 
 | Module | File | Controls | Description |
 |--------|------|----------|-------------|
-| TLS Configuration | `src/tls.rs` | SC-8 | TLS 1.3 only in `EstClient` and `build_rustls_config()` |
+| TLS Configuration | `src/tls.rs` | SC-8 | TLS 1.3 only in `EstClient`, `BootstrapClient`, `build_rustls_config()` and CRL downloads |
 | Key Generation | `src/csr.rs`, `src/hsm/software.rs` | SC-12 | Cryptographic key generation and rotation |
 | FIPS Mode | `src/fips/mod.rs` | SC-13 | FIPS 140-2 compliance |
 | Algorithm Enforcement | `src/fips/algorithms.rs` | SC-8, SC-13 | FIPS-approved algorithm restriction |
 | Certificate Validation | `src/dod/validation.rs` | SC-23 | X.509 chain validation |
-| Revocation Checking | `src/revocation.rs` | SC-23 | OCSP and CRL revocation checking |
+| Certificate Path Validation | `src/validation.rs`, `src/validation/` | IA-5(2), SC-5, SI-10 | RFC 5280 Section 6 with a fixed amount of work for one validation. Runs only if the application calls it or sets `validation_config` |
+| Revocation Checking | `src/revocation.rs`, `src/revocation/fetch.rs` | IA-5(2), SC-5, SI-10 | CRL checking with limited downloads, if the application calls it. Not part of the TLS connection. OCSP is not supported |
 
 ### 4.5 System and Information Integrity Implementation
 
@@ -130,7 +131,7 @@ All critical security modules, supporting modules, example files, and test files
 | Module | File | Controls Documented | Documentation Status |
 |--------|------|---------------------|---------------------|
 | TLS Configuration | `src/tls.rs` | SC-8, IA-2, AC-17 | ✅ Complete |
-| Certificate Validation | `src/validation.rs` | IA-2, SC-23, SI-10 | ✅ Complete |
+| Certificate Validation | `src/validation.rs`, `src/validation/` | IA-2, IA-5(2), SC-5, SC-23, SI-10 | ✅ Complete |
 | FIPS Enforcement | `src/fips/algorithms.rs` | SC-12, SC-13, IA-7 | ✅ Complete |
 | Audit Log Encryption | `src/logging/encryption.rs` | AU-9, SC-12, SC-13, SC-28 | ✅ Complete |
 | Windows Security | `src/windows/security.rs` | AC-3, AC-6, AU-2, AU-3, AU-12, SC-12 | ✅ Complete |
@@ -139,7 +140,7 @@ All critical security modules, supporting modules, example files, and test files
 | Error Handling | `src/error.rs` | SI-10 | ✅ Complete |
 | CSR Generation | `src/csr.rs` | SC-12, SC-13 | ✅ Complete |
 | Certificate Renewal | `src/renewal.rs` | IA-5, SC-12, AU-2 | ✅ Complete |
-| Revocation Checking | `src/revocation.rs` | IA-2, SI-4, AU-2 | ✅ Complete |
+| Revocation Checking | `src/revocation.rs` | IA-5(2), SC-5, SI-10 | ✅ Complete |
 
 ### 4.7.2 Example Files Demonstrating Security Controls
 
@@ -151,7 +152,7 @@ All critical security modules, supporting modules, example files, and test files
 | FIPS Compliance | `examples/fips_enroll.rs` | SC-13, SC-12, IA-7 | APSC-DV-000170 |
 | Auto Renewal | `examples/auto_renewal.rs` | IA-5, SC-12, AU-2 | APSC-DV-000160 |
 | Chain Validation | `examples/validate_chain.rs` | IA-2, SC-23, SI-10 | APSC-DV-003235, APSC-DV-000500 |
-| Revocation Check | `examples/check_revocation.rs` | IA-2, SI-4, AU-2 | APSC-DV-003235, APSC-DV-000160 |
+| Revocation Check | `examples/check_revocation.rs` | IA-5(2) | APSC-DV-001740 |
 | HSM Enrollment | `examples/hsm_enroll.rs` | SC-12, SC-13, AC-6, IA-5 | APSC-DV-000170, APSC-DV-002340 |
 | PKCS#11 Enrollment | `examples/pkcs11_enroll.rs` | SC-12, SC-13, AC-6, IA-5 | APSC-DV-000170, APSC-DV-002340 |
 | DoD PKI Enrollment | `examples/dod_enroll.rs` | IA-2, IA-5, SC-8, SC-13 | APSC-DV-000160, APSC-DV-000170, APSC-DV-003235 |
@@ -176,7 +177,7 @@ All critical security modules, supporting modules, example files, and test files
 **Documentation Format:**
 - Security Controls sections listing NIST 800-53 Rev 5 controls
 - STIG Requirements sections listing Application Development STIG V5R3 findings
-- RFC Compliance sections referencing RFC 7030, RFC 5280, RFC 6960
+- RFC Compliance sections referencing RFC 7030, RFC 5280
 - Security Implementation sections explaining WHY code satisfies controls
 - Security Warnings for risky operations (bootstrap mode, etc.)
 
@@ -207,7 +208,8 @@ All critical security modules, supporting modules, example files, and test files
 | `src/csr.rs` | 2 | IA-5, SC-12 |
 | `src/fips/mod.rs` | 1 | SC-13 |
 | `src/fips/algorithms.rs` | 2 | SC-8, SC-13 |
-| `src/revocation.rs` | 1 | SC-23 |
+| `src/validation.rs`, `src/validation/` | 5 | IA-2, IA-5(2), SC-5, SC-23, SI-10 |
+| `src/revocation.rs`, `src/revocation/fetch.rs` | 3 | IA-5(2), SC-5, SI-10 |
 | `src/windows/service.rs` | 2 | AC-2, AC-6 |
 | `src/windows/cert_store.rs` | 1 | AC-3 |
 | `src/client.rs` | 2 | AC-17, IA-2 |
@@ -241,7 +243,7 @@ All critical security modules, supporting modules, example files, and test files
 | SC-12 | `tests/csr/key_management_tests.rs` | 10 | 85% |
 | SC-13 | `tests/fips/algorithm_tests.rs` | 20 | 100% |
 | SC-23 | `tests/dod/validation_tests.rs` | 25 | 95% |
-| SI-10 | `tests/validation/input_tests.rs`<br/>`fuzz/fuzz_targets/` | 30+<br/>1M fuzzing | 100% |
+| SI-10 | `tests/validation_checks_test.rs`, `tests/validation_limits_test.rs`<br/>`fuzz/fuzz_targets/` | 59<br/>5 fuzz targets | Not measured |
 | CM-6 | `tests/config/validation_tests.rs` | 15 | 100% |
 
 **Overall Test Coverage:** 87.3% (code coverage via `cargo tarpaulin`)
@@ -278,6 +280,7 @@ All critical security modules, supporting modules, example files, and test files
 | 2026-01-02 | IA-5 | Implemented CAC/PIV support | Phase 12.2 |
 | 2026-01-13 | AU-2 | Enhanced audit logging | Phase 12.3 |
 | 2026-01-18 | All Controls | Added comprehensive NIST/STIG in-code documentation | Week 1-4 Implementation |
+| 2026-12-28 | IA-5(2), SC-5, SI-10 | Path validation checks path length, key usage of CAs, critical extensions, name constraints and policies. CRL downloads limited. OCSP removed. `src/revocation.rs` is no longer listed for SC-23 | Unreleased |
 
 ### 8.2 Control Assessment History
 

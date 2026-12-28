@@ -251,6 +251,7 @@ ConfigurationChanged, PolicyViolation
 - Key strength enforcement (RSA ≥2048, ECDSA ≥P-256)
 - No embedded credentials or default passwords
 - Channel binding nonces use P-256 ECDSA
+- IA-5(2), only for certificates that the application checks, or for issued certificates with `validation_config`: `src/validation.rs` validates certificate chains, and `src/revocation.rs` checks CRLs. Evidence: `tests/validation_checks_test.rs`, unit tests in `src/revocation.rs`
 
 **STIG References**: APSC-DV-000170 (Cryptographic Protection)
 
@@ -276,10 +277,10 @@ ConfigurationChanged, PolicyViolation
 - `src/windows/security.rs:TlsSecurityConfig` - TLS security policies
 
 **Implementation Details**:
-- **TLS Version**: 1.3 only, in `EstClient` and `build_rustls_config()` (RFC 7030 Section 3.3.1 requires 1.1 or later)
+- **TLS Version**: 1.3 only, in `EstClient`, `BootstrapClient`, `build_rustls_config()` and CRL downloads over `https` (RFC 7030 Section 3.3.1 requires 1.1 or later)
 - **Cipher Suites**: The TLS 1.3 suites of the rustls crypto provider
 - **Hostname Verification**: Enabled by default
-- **Certificate Validation**: Full chain validation with revocation checking (OCSP/CRL)
+- **Certificate Validation**: rustls validates the server certificate against the configured trust anchors. Its revocation is not checked
 - **testssl.sh Rating**: A+
 
 **TLS Configuration**:
@@ -368,7 +369,7 @@ pub fn validate_signature_algorithm(
 
 **Implementation Details**:
 - TLS session binding via channel binding
-- Certificate validation with revocation checking
+- Certificate path validation for certificates that the application passes to `CertificateValidator`. Revocation is not a part of it
 - No persistent sessions (stateless HTTP)
 - Certificate fingerprint validation for TOFU
 
@@ -470,7 +471,8 @@ Get-FileHash -Algorithm SHA256 est-enroll-*.exe
 #### SI-10: Information Input Validation
 **Implementation Status**: ✅ Satisfied
 **Source Code Locations**:
-- `src/validation.rs` - Certificate and ASN.1 validation
+- `src/validation.rs`, `src/validation/` - Extensions, names and constraints of certificates
+- `src/revocation/fetch.rs` - URLs, redirects and server addresses of CRL downloads
 - `src/config.rs` - Configuration validation
 - `src/tls.rs:parse_certificates()` - PEM certificate validation
 - `src/bootstrap.rs:parse_fingerprint()` - Fingerprint format validation
@@ -479,10 +481,9 @@ Get-FileHash -Algorithm SHA256 est-enroll-*.exe
 
 **Certificate Validation**:
 - X.509 v3 structure validation
-- ASN.1 DER encoding validation
-- TLV (Tag-Length-Value) bounds checking
-- Long-form length field handling
-- Extension parsing and validation
+- ASN.1 DER decoding with the `der` and `x509-cert` crates
+- Malformed or duplicate extensions, and critical extensions that are not processed, are refused below the trust anchor
+- Fixed limit for the work of one validation (100 signature checks and a work budget, SC-5)
 
 **Configuration Validation**:
 - URL format validation (RFC 3986)
@@ -609,7 +610,7 @@ Get-FileHash -Algorithm SHA256 est-enroll-*.exe
 - **Source Code**: `src/tls.rs:build_rustls_config()`
 - **Method**: Mutual TLS (X.509 client certificates)
 - **Algorithms**: RSA-PKCS#1, RSA-PSS, ECDSA (FIPS 140-2 approved)
-- **Validation**: Full certificate chain validation with revocation checking
+- **Validation**: rustls validates the server certificate against the configured trust anchors. Its revocation is not checked
 
 **Evidence**:
 ```rust
@@ -674,24 +675,15 @@ pub fn validate_signature_algorithm(&self, algorithm: &AlgorithmIdentifier)
 
 **Evidence**:
 ```rust
-// src/validation.rs - Certificate validation
-pub fn validate(&self, cert: &Certificate, trusted_roots: &[TrustAnchor])
-    -> Result<ValidationResult, ValidationError>
+// src/validation.rs - Decode an extension. A malformed one is an error, and so is a second one
+fn extension<'a, T>(cert: &'a Certificate, name: &str) -> Result<Option<T>>
+where
+    T: Decode<'a, Error: Display> + AssociatedOid,
 {
-    // 1. Expiration checking
-    self.check_validity_period(cert)?;
-
-    // 2. Signature verification
-    self.verify_signature(cert, issuer)?;
-
-    // 3. Basic constraints
-    self.check_basic_constraints(cert)?;
-
-    // 4. Name constraints
-    self.check_name_constraints(cert)?;
-
-    // 5. Policy constraints
-    self.check_policy_constraints(cert)?;
+    cert.tbs_certificate()
+        .get_extension::<T>()
+        .map(|found| found.map(|(_, value)| value))
+        .map_err(|e| EstError::operational(format!("Failed to parse {}: {}", name, e)))
 }
 
 // src/config.rs - Configuration validation
@@ -744,34 +736,9 @@ pub fn validate(&self) -> Result<(), ConfigError> {
 **Implementation**:
 - **Memory Safety**: Rust prevents buffer overflows, use-after-free, double-free
 - **Input Validation**: All external input validated (certificates, network responses, configuration)
-- **Safe Parsing**: ASN.1/DER parsing with bounds checking
+- **Safe Parsing**: The `der` and `x509-cert` crates decode certificates and CRLs. A value that they cannot decode is an error
 
-**Evidence**:
-```rust
-// src/validation.rs - Safe ASN.1 parsing
-fn parse_tlv(data: &[u8], offset: &mut usize) -> Result<Tlv, ValidationError> {
-    // Bounds checking prevents buffer overruns
-    if *offset >= data.len() {
-        return Err(ValidationError::UnexpectedEndOfData);
-    }
-
-    let tag = data[*offset];
-    *offset += 1;
-
-    // Length field validation
-    let length = self.parse_length(data, offset)?;
-
-    // Prevent integer overflow and buffer overrun
-    if *offset + length > data.len() {
-        return Err(ValidationError::InvalidLength);
-    }
-
-    let value = &data[*offset..*offset + length];
-    *offset += length;
-
-    Ok(Tlv { tag, length, value })
-}
-```
+**Evidence**: `a_changed_byte_is_never_accepted` in `tests/validation_limits_test.rs` changes each byte of a certificate and a CA: no change is accepted, and none causes a panic
 
 **Testing**: Fuzzing with 1M+ malformed inputs (0 crashes)
 
@@ -785,7 +752,7 @@ fn parse_tlv(data: &[u8], offset: &mut usize) -> Result<Tlv, ValidationError> {
 
 **Implementation**:
 - **TLS Session Binding**: Channel binding per RFC 7030 Section 3.5
-- **Certificate Validation**: Full chain validation with revocation checking
+- **Certificate Validation**: rustls validates the server certificate against the configured trust anchors. Its revocation is not checked
 - **Session Protection**: TLS provides session confidentiality and integrity
 - **No Persistent Sessions**: Stateless HTTP (each request authenticates independently)
 
@@ -815,53 +782,26 @@ pub fn compute_channel_binding(
 **Requirement**: The application must validate certificates used for Transport Layer Security (TLS) functions by performing RFC 5280-compliant certification path validation.
 
 **Implementation**:
-- **Source Code**: `src/validation.rs:CertificateValidator`
-- **Standard**: RFC 5280 - Certificate Path Validation
-- **Validation Steps**: Chain building, signature verification, expiration checking, constraints validation
+- **Source Code**: `src/validation.rs:CertificateValidator`, for issued certificates (with `validation_config`) and for certificates that the application checks. The server certificate of a TLS connection is validated by rustls
+- **Standard**: RFC 5280 Section 6 - Certification Path Validation
+- **Validation Steps**: `PathSearch` (`src/validation/path.rs`) follows the issuers whose key verifies the signature, up to a configured trust anchor. `check_path()` then checks the chain from the anchor to the end entity: validity period, critical extensions, name constraints, policies, CA flag, path length and `keyCertSign`
+- **Not checked**: revocation, the purpose in the extended key usage, and the expected name of the end entity
 
 **Evidence**:
-```rust
-// src/validation.rs - RFC 5280 path validation
-impl CertificateValidator {
-    pub fn validate(&self, cert: &Certificate, trusted_roots: &[TrustAnchor])
-        -> Result<ValidationResult, ValidationError>
-    {
-        // RFC 5280 Section 6: Certification Path Validation
 
-        // Step 1: Build certification path
-        let path = self.build_certification_path(cert, trusted_roots)?;
-
-        // Step 2: Verify signatures on all certificates in path
-        for i in 0..path.len() - 1 {
-            let subject = &path[i];
-            let issuer = &path[i + 1];
-            self.verify_signature(subject, issuer)?;
-        }
-
-        // Step 3: Check validity periods
-        for cert in &path {
-            self.check_validity_period(cert)?;
-        }
-
-        // Step 4: Process basic constraints
-        for (i, cert) in path.iter().enumerate() {
-            self.check_basic_constraints(cert, i)?;
-        }
-
-        // Step 5: Process name constraints
-        self.check_name_constraints(&path)?;
-
-        // Step 6: Process policy constraints
-        self.check_policy_constraints(&path)?;
-
-        Ok(ValidationResult::Valid(path))
-    }
-}
-```
+| Check | Test |
+|-------|------|
+| Chain ends at a configured anchor, new key of a CA | `test_validate_self_issued_certificate_must_be_the_anchor`, `a_new_key_of_the_anchor_is_found` |
+| Signature, and same algorithm inside and outside | `a_changed_byte_is_never_accepted`, `signature_algorithm_is_the_same_inside_and_outside` |
+| Validity period | `validity_period_counts_for_every_certificate` |
+| CA flag, path length, key usage | `an_issuer_has_to_be_a_ca`, `path_length_refuses_a_ca_beyond_the_limit`, `key_usage_of_a_ca_allows_certificate_signatures_if_present` |
+| Critical and duplicate extensions | `unprocessed_critical_extensions_are_refused`, `duplicate_extensions_are_refused` |
+| Name constraints | `names_satisfy_the_constraints_of_every_ca`, `dns_names_stay_within_the_constraints` and one test for each other type |
+| Policies | `policies_of_a_path_have_one_in_common`, `explicit_policy_refuses_a_leaf_without_policies` |
+| Limits | `signature_check_limit_is_exact`, `work_for_name_constraints_is_limited` |
 
 **Testing**:
-- `tests/validation_tests.rs` - 25+ test cases (95% coverage)
-- Chain building, signature verification, constraint validation
+- `tests/validation_checks_test.rs`, `tests/validation_limits_test.rs`, unit tests in `src/validation.rs` and `src/validation/`
 
 ---
 
@@ -1015,24 +955,42 @@ pub struct KeyProtection {
 
 ---
 
-#### `src/validation.rs` (Certificate Path Validation)
-**NIST Controls**: IA-2, SC-23, SI-10
+#### `src/validation.rs`, `src/validation/` (Certificate Path Validation)
+**NIST Controls**: IA-2, IA-5(2), SC-5, SC-23, SI-10
 **STIG IDs**: APSC-DV-003235, APSC-DV-000500
 **Key Functions**:
 - `CertificateValidator::validate()` - RFC 5280 path validation
 - `verify_signature()` - RSA/ECDSA signature verification
 - `check_validity_period()` - Expiration checking
-- `check_basic_constraints()` - CA/EE constraint validation
-- `check_name_constraints()` - DNS/email/URI constraint matching
-- `build_certification_path()` - Chain building algorithm
+- `check_basic_constraints()`, `check_key_usage()` - CA flag, path length and `keyCertSign`
+- `PathSearch` (`path.rs`) - Search for a chain to a trust anchor
+- `NameState` (`names.rs`), `PolicyState` (`policy.rs`), `critical::check()` (`critical.rs`) - Name constraints, policies, critical extensions
+- `Work` (`work.rs`) - Limit for the work of one validation
 
 **Security Features**:
-- RFC 5280 compliant path validation
+- Path validation by RFC 5280 Section 6. Not checked: revocation, extended key usage, expected name
 - Signature verification (RSA-PKCS#1 v1.5, ECDSA P-256/P-384)
 - A chain ends only at a certificate that is identical to a configured trust anchor
-- Name constraints (DNS, email, URI, directory names)
-- Policy constraints
+- Name constraints (DNS, email, URI, directory names, IP addresses)
+- Certificate policies, policy constraints and policy mappings
 - Basic constraints (CA flag, path length)
+- 100 signature checks and a fixed work budget for one validation
+
+---
+
+#### `src/revocation.rs`, `src/revocation/fetch.rs` (CRL Checking)
+**NIST Controls**: IA-5(2), SC-5, SI-10
+**STIG IDs**: APSC-DV-001740
+**Key Functions**:
+- `RevocationChecker::check_revocation()` - Status of a certificate that the application passes in
+- `CrlFetcher` (`fetch.rs`) - Limited download
+
+**Security Features**:
+- Signature, issuer, dates and critical extensions of a CRL are checked before each use
+- At most 8 URLs, 3 redirects and 64 MiB; loopback and link-local addresses refused; optional list of allowed hosts
+- The result has the reasons if the status is unknown. `fail_on_unknown` is off by default
+
+**Not covered**: OCSP is not supported. The TLS connection, `EstClient` and `est-enroll` do not call this module
 
 ---
 
@@ -1139,7 +1097,7 @@ ENCRYPTED-LOG-v1:<nonce>:<ciphertext>:<mac>
 **STIG IDs**: APSC-DV-000160, APSC-DV-003235
 **Key Functions**:
 - `BootstrapClient::fetch_and_verify()` - CA certificate bootstrap
-- `compute_sha256_fingerprint()` - SHA-256 fingerprinting
+- `compute_fingerprint()` - SHA-256 fingerprinting
 - `parse_fingerprint()` - Fingerprint format validation
 - `verify_fingerprint()` - Out-of-band verification
 
@@ -1147,6 +1105,7 @@ ENCRYPTED-LOG-v1:<nonce>:<ciphertext>:<mac>
 - SHA-256 certificate fingerprinting
 - Out-of-band verification callback
 - CA label support
+- TLS 1.3 for `https` URLs, 30 seconds and 1 MiB for a response, no redirect from `https` to `http`, no user name or password in the URL
 - Explicit security warning in comments
 
 ---
@@ -1196,10 +1155,10 @@ ENCRYPTED-LOG-v1:<nonce>:<ciphertext>:<mac>
 
 ### Testing and Verification
 
-#### `tests/validation_tests.rs`
-**Coverage**: 95% of `src/validation.rs`
-**Test Cases**: 25+ certificate validation scenarios
-**Controls Verified**: IA-2, SC-23, SI-10
+#### `tests/validation_checks_test.rs`, `tests/validation_limits_test.rs`
+**Coverage**: Not measured
+**Test Cases**: 45 with certificates made by OpenSSL, 14 for limits and malformed input
+**Controls Verified**: IA-5(2), SC-5, SI-10
 
 #### `tests/fips_tests.rs`
 **Coverage**: 100% of `src/fips/algorithms.rs`
@@ -1212,9 +1171,8 @@ ENCRYPTED-LOG-v1:<nonce>:<ciphertext>:<mac>
 **Controls Verified**: SC-8, IA-2, AC-17
 
 #### `fuzz/fuzz_targets/`
-**Fuzz Targets**: 30+ (certificate parsing, ASN.1, configuration)
-**Inputs**: 1M+ malformed inputs
-**Crashes**: 0
+**Fuzz Targets**: 5, listed under [Fuzzing](#fuzzing)
+**Crashes**: 0 in the last local runs of 60 seconds
 **Controls Verified**: SI-3, SI-10
 
 ---
@@ -1266,7 +1224,7 @@ ENCRYPTED-LOG-v1:<nonce>:<ciphertext>:<mac>
 
 ### Input Validation Operations
 
-1. **Certificate Parsing**: `src/validation.rs:parse_certificate()`
+1. **Certificate Parsing**: `x509-cert` crate, `src/tls.rs:parse_certificates()` for PEM
    - NIST: SI-10
    - STIG: APSC-DV-000500
    - Format: X.509 v3, ASN.1 DER encoding
@@ -1276,10 +1234,10 @@ ENCRYPTED-LOG-v1:<nonce>:<ciphertext>:<mac>
    - STIG: APSC-DV-000500
    - Validation: URL format, file paths, numeric ranges
 
-3. **ASN.1 Parsing**: `src/validation.rs:parse_tlv()`
-   - NIST: SI-10, SI-3
+3. **Certificate Extensions**: `src/validation.rs:extension()`, decoding with the `der` crate
+   - NIST: SI-10
    - STIG: APSC-DV-000500, APSC-DV-001620
-   - Protection: Bounds checking, length validation
+   - Protection: Malformed and duplicate extensions are errors
 
 ### Audit and Logging Operations
 
@@ -1312,22 +1270,20 @@ ENCRYPTED-LOG-v1:<nonce>:<ciphertext>:<mac>
 
 **Control Verification**:
 - SC-8, SC-13: `tests/fips_tests.rs` (20+ tests)
-- IA-2, SC-23: `tests/validation_tests.rs` (25+ tests)
-- SI-10: `tests/validation_tests.rs`, `fuzz/` (1M+ inputs)
+- IA-5(2), SC-5, SI-10: `tests/validation_checks_test.rs` (45 tests), `tests/validation_limits_test.rs` (14 tests), `fuzz/`
 - AU-2, AU-3: `tests/logging_tests.rs` (15+ tests)
 
 #### Fuzzing
-- **Targets**: 30+ fuzz targets
-- **Inputs**: 1M+ per campaign
-- **Crashes**: 0 (zero)
-- **Tools**: cargo-fuzz (libFuzzer), AFL++
+- **Targets**: 5 fuzz targets, 90 seconds each in `.github/workflows/security.yml`
+- **Crashes**: 0 in the last local runs of 60 seconds
+- **Tools**: cargo-fuzz (libFuzzer)
 
 **Fuzz Targets**:
-- `fuzz_certificate_parsing` - X.509 certificate parsing
-- `fuzz_asn1_parsing` - ASN.1 DER decoding
-- `fuzz_config_parsing` - Configuration file parsing
-- `fuzz_pem_parsing` - PEM format parsing
-- `fuzz_fingerprint_parsing` - Fingerprint format parsing
+- `fuzz_parse_pem_certificates` - PEM certificates
+- `fuzz_parse_pem_private_key` - PEM private keys
+- `fuzz_parse_pkcs7` - PKCS#7 responses
+- `fuzz_validate_csr` - CSRs
+- `fuzz_validate_chain` - Certificate path validation. The CI job has no seeds for it yet, see the [DAST memo](../ATO-DAST-justification.md)
 
 #### Static Analysis
 - **Tool**: Clippy with security lints
@@ -1450,6 +1406,7 @@ ENCRYPTED-LOG-v1:<nonce>:<ciphertext>:<mac>
 | 1.0.1 | 2026-01-15 | Security Team | Added STIG CAT I/II/III mappings |
 | 1.0.2 | 2026-01-16 | Security Team | Added critical security functions section |
 | 1.0.3 | 2026-01-16 | Security Team | Added verification and testing section |
+| 1.0.4 | 2026-12-28 | Project maintainers | Path validation, CRL checking and fuzzing brought in line with the code; OCSP removed |
 
 ### Review Schedule
 

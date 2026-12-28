@@ -48,9 +48,7 @@ ca_bundle_path = "C:\\ProgramData\\Department of War\\EST\\ca-bundle.pem"
 
 # Certificate validation options
 [trust.validation]
-# Require revocation checking (OCSP/CRL)
-# STIG APSC-DV-003235: Certificate revocation checking required
-require_revocation_check = true
+# Revocation is not checked: see "REVOCATION CHECKING" below
 
 # Maximum certificate chain depth
 max_chain_depth = 5
@@ -268,43 +266,16 @@ require_pfs = true
 verify_hostname = true
 
 # ==============================================================================
-# REVOCATION CHECKING CONFIGURATION
+# REVOCATION CHECKING
 # ==============================================================================
 
-[revocation]
-# Enable revocation checking (REQUIRED for DoD)
-# STIG APSC-DV-003235: Check certificate revocation status
-enabled = true
-
-# Require valid revocation response (fail if unavailable)
-# Recommendation: true for high-security environments
-require_valid = true
-
-# OCSP configuration
-[revocation.ocsp]
-# Enable OCSP (Online Certificate Status Protocol)
-enabled = true
-
-# OCSP timeout (seconds)
-timeout_secs = 10
-
-# Use OCSP stapling if available
-use_stapling = true
-
-# CRL configuration
-[revocation.crl]
-# Enable CRL (Certificate Revocation List) as fallback
-enabled = true
-
-# CRL download timeout (seconds)
-timeout_secs = 30
-
-# CRL cache duration (seconds)
-# Default: 3600 (1 hour)
-cache_duration_secs = 3600
-
-# CRL cache location
-cache_path = "C:\\ProgramData\\Department of War\\EST\\crl-cache"
+# The enrollment client does not check whether a certificate is revoked, and this
+# file has no setting for it.
+#
+# Applications that use the library can check with its `revocation` feature. It
+# downloads CRLs; OCSP and OCSP stapling are not supported.
+#
+# STIG APSC-DV-003235: record this as an open item for the deployment.
 
 # ==============================================================================
 # LOGGING CONFIGURATION
@@ -363,7 +334,6 @@ enabled = true
 # - Authentication events (success/failure)
 # - Certificate validation results
 # - Configuration changes
-# - Revocation check results
 # - FIPS mode violations
 
 # SIEM integration (when available)
@@ -480,7 +450,6 @@ expiry_warning_days = 7
 # 6. Networking
 #    □ Verify HTTPS connectivity to EST server
 #    □ Configure firewall rules (outbound HTTPS)
-#    □ Verify OCSP/CRL access (if behind proxy)
 #
 # 7. Monitoring
 #    □ Configure log aggregation/SIEM

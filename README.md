@@ -44,9 +44,9 @@ A Rust implementation of an **RFC 7030 compliant EST (Enrollment over Secure Tra
 
 - 🔄 **Automatic Certificate Renewal** - Background monitoring with configurable thresholds
 - 🔒 **Hardware Security Module (HSM) Integration** - Trait-based abstraction for secure key storage
-- ✅ **Certificate Chain Validation** - RFC 5280 path validation
+- ✅ **Certificate Chain Validation** - RFC 5280 path validation, within [fixed limits](docs/docs/security.md#validation-limits)
 - 📊 **Metrics and Monitoring** - Operation tracking and performance metrics
-- 🚫 **Certificate Revocation** - CRL checking with RSA and ECDSA signatures; OCSP support is not complete
+- 🚫 **Certificate Revocation** - CRL checking with RSA and ECDSA signatures, for the certificates that your application passes in; OCSP is not supported
 - 🔐 **Encrypted Private Keys** - CMS EnvelopedData decryption
 
 ### Design Philosophy
@@ -214,7 +214,7 @@ usg-est-client = { version = "2.1", default-features = false, features = ["csr-g
 | `renewal` | ❌ | Automatic certificate renewal scheduler |
 | `validation` | ❌ | RFC 5280 certificate chain validation |
 | `metrics` | ❌ | Operation metrics collection |
-| `revocation` | ❌ | CRL revocation checking (OCSP support is not complete) |
+| `revocation` | ❌ | CRL revocation checking (OCSP is not supported) |
 | `enveloped` | ❌ | CMS EnvelopedData decryption |
 | `fips` | ❌ | TLS and most PKI operations in the AWS-LC FIPS module, Linux only; see [what runs in the module](docs/fips-compliance.md#what-runs-in-the-module) |
 | `windows` | ❌ | Windows platform integration (CNG key provider, certificate store, DPAPI, TPM) |
@@ -290,7 +290,7 @@ See the [`examples/`](examples/) directory for complete working examples:
 - `reenroll.rs` - Certificate re-enrollment
 - `server_keygen.rs` - Server-side key generation
 - `auto_renewal.rs` - Automatic certificate renewal (requires `renewal` feature)
-- `check_revocation.rs` - Certificate revocation checking with CRL and OCSP (requires `revocation` feature)
+- `check_revocation.rs` - Certificate revocation checking with CRLs (requires `revocation` feature)
 - `hsm_enroll.rs` - Hardware Security Module integration (requires `hsm` and `csr-gen` features)
 
 Run an example:
@@ -303,7 +303,7 @@ cargo run --example simple_enroll --features csr-gen
 
 ### TLS Configuration
 
-- **TLS 1.3 only**: `EstClient` and `build_rustls_config()` refuse a server that supports nothing newer than TLS 1.2
+- **TLS 1.3 only**: `EstClient`, `BootstrapClient` and `build_rustls_config()` refuse a server that supports nothing newer than TLS 1.2, and so do CRL downloads over `https`
 - **Certificate validation**: Uses Mozilla's root certificates via `webpki-roots`
 - **Client authentication**: Supports mutual TLS with client certificates
 
@@ -318,7 +318,7 @@ cargo run --example simple_enroll --features csr-gen
 
 ### Bootstrap Mode
 
-⚠️ **Warning**: Bootstrap mode (`BootstrapClient`) performs **no TLS verification**. It should only be used for initial CA discovery with out-of-band fingerprint verification.
+⚠️ **Warning**: Bootstrap mode (`BootstrapClient`) performs **no TLS verification**. It should only be used for initial CA discovery with out-of-band fingerprint verification. It limits the time and size of a response, see [Limits of `BootstrapClient`](docs/docs/security.md#limits-of-bootstrapclient).
 
 ### Best Practices
 

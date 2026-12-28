@@ -158,7 +158,7 @@ fn matches_on_curve(
 /// The curve of an EC public key.
 ///
 /// RFC 5480 §2.1.1: the parameters of `id-ecPublicKey` MUST be a named curve.
-fn named_curve(spki: &spki::SubjectPublicKeyInfoOwned) -> Result<ObjectIdentifier> {
+pub(crate) fn named_curve(spki: &spki::SubjectPublicKeyInfoOwned) -> Result<ObjectIdentifier> {
     if spki.algorithm.oid != ID_EC_PUBLIC_KEY {
         return Err(EstError::operational(format!(
             "ECDSA signature, but the key type is {}",

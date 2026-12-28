@@ -116,6 +116,10 @@ This document summarizes the comprehensive security hardening efforts completed 
 - **Fix:** Added 100KB maximum with header and body validation
 - **Impact:** Prevents memory exhaustion from rogue OCSP servers
 
+> **Note (2026-12-28):** This is a dated report and its findings are unchanged. The OCSP code and its limit
+> have since been removed: OCSP is not supported. CRL downloads are limited to 64 MiB, 8 URLs for each
+> certificate and 3 redirects.
+
 #### 17. URL Scheme Validation Bypass (CVSS 5.3)
 - **Location:** `src/config.rs:156-193`
 - **Issue:** Accepted any URL scheme including `file://`, `javascript:`, etc.
@@ -237,7 +241,7 @@ Remaining items are maintenance tasks (~326 unwrap() calls in internal code path
    - Explicit overflow detection
 
 4. **Resource Limits**
-   - 100KB OCSP response maximum
+   - 100KB OCSP response maximum (removed with the OCSP code, see the note at item 16)
    - 100MB ASN.1 length sanity check
    - Cache size enforcement
 

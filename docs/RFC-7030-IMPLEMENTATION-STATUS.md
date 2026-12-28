@@ -101,8 +101,8 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 **Implementation:** [src/tls.rs](../src/tls.rs)
 
 **Capabilities:**
-- TLS 1.3 only, in `EstClient` and `build_rustls_config()`. A server that supports
-  nothing newer than TLS 1.2 is refused
+- TLS 1.3 only, in `EstClient`, `BootstrapClient`, `build_rustls_config()` and CRL downloads
+  over `https`. A server that supports nothing newer than TLS 1.2 is refused
 - Certificate chain validation
 - Custom trust anchor configuration
 - Built-in WebPKI trust roots
@@ -216,8 +216,10 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 - Trust-On-First-Use certificate acquisition
 - SHA-256 fingerprint calculation
 - Out-of-band fingerprint verification support
-- Automatic trust anchor configuration
 - Security warnings for unverified bootstrapping
+- Limits of `BootstrapClient`: TLS 1.3 for `https` URLs, 30 seconds and 1 MiB for a response, at most
+  10 redirects and none from `https` to `http`, no user name or password in the URL. An `http` URL is
+  accepted, without TLS
 
 **RFC Reference:** RFC 7030 Section 4.1.1
 
@@ -277,18 +279,38 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 ### ✅ Certificate Validation
 
 **Status:** ✅ **COMPLETE**
-**Implementation:** [src/validation/](../src/validation/)
+**Implementation:** [src/validation.rs](../src/validation.rs), [src/validation/](../src/validation/)
 
 **Capabilities:**
-- RFC 5280 certificate chain validation
+- Certificate chain validation by RFC 5280 Section 6. Every CA certificate with the issuer's name is
+  tried, so a CA with a new key is found, also through the rollover certificates of RFC 7030
+  Section 4.1.3
 - Signature verification: RSA PKCS#1 v1.5 and ECDSA on P-256 or P-384, with
   SHA-256/384/512 (fewer combinations with `fips`, see
   [fips-compliance.md](fips-compliance.md#what-runs-in-the-module))
 - A chain ends only at a certificate that is identical to a configured trust anchor
 - Validity period checking
-- Key usage verification
-- Extended key usage validation
-- Name constraints checking
+- CA flag, path length, and `keyCertSign` in the key usage of CAs
+- Critical extensions that are not processed are refused, and so are duplicate extensions
+- Name constraints: DNS names, email addresses, URIs, directory names and IP addresses
+- Certificate policies: explicit policy, policy mappings and inhibit anyPolicy
+
+**Limits:**
+- The extended key usage is not compared with a purpose. A critical one gives a warning
+- Names with non-ASCII characters are compared byte for byte. RFC 5280 Section 7.1 asks for a string
+  preparation (RFC 4518) that is not implemented. If a CA encodes such a name in two ways, no chain
+  is found, and a CRL of this CA is not used
+- `EstClient` passes no intermediate certificates, so it does not follow a key rollover: configure
+  the issuing CA, and after a change of its key the new certificate, as trust anchors
+- The policies that a trust anchor lists are no limit for the certificates below it, but its
+  constraints are. The caller cannot require a policy, and the policies are not returned
+- One validation stops after 100 signature checks or a fixed amount of work, and then refuses the
+  certificate. A chain of more than about 1.7 MB is over the limit. No setting raises it
+- `ValidationConfig::check_revocation` only adds a warning
+- See the [security guide](docs/security.md#certificate-path-validation-rfc-5280)
+
+**Testing:** `tests/validation_checks_test.rs` with certificates made by OpenSSL,
+`tests/validation_limits_test.rs`, unit tests, and the fuzz target `fuzz_validate_chain`
 
 **Feature:** `validation`
 
@@ -296,20 +318,31 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 
 ### 🟡 Revocation Checking
 
-**Status:** CRL implemented with the limits below, OCSP not complete
+**Status:** CRL implemented with the limits below, OCSP not supported
 **Implementation:** [src/revocation.rs](../src/revocation.rs)
 
 **Capabilities:**
 - CRLs that the issuer of the certificate signed itself, RSA or ECDSA. Signature, issuer
   name, `cRLSign`, `thisUpdate`, `nextUpdate` and critical extensions are checked before
   each use, from the network and from the cache
+- The signature algorithm outside the signed part must equal the one inside
+- `RevocationCheckResult::errors` says why a distribution point gave no answer
 - Partitioned CRLs (with an issuing distribution point) can revoke a certificate, but
   never confirm that it is valid (RFC 5280 Section 5.2.5)
 - CRL cache with a configurable duration and number of entries
 
 **Limits:**
-- Delta CRLs, indirect CRLs, CRLs without `nextUpdate` and CRLs over 64 MiB are refused
-- OCSP is not complete: a check ends as `Unknown`. Use CRLs
+- Delta CRLs, indirect CRLs, CRLs for attribute certificates only, CRLs without `nextUpdate` and
+  CRLs over 64 MiB are refused
+- A CRL from a distribution point that is for some reasons only can revoke, but not confirm
+- At most 8 URLs for each certificate and 3 redirects for each URL. `https` servers need TLS 1.3.
+  Loopback and link-local addresses are refused, private addresses are allowed; `allowed_hosts`
+  limits the servers to a list
+- `fail_on_unknown` is off by default: a certificate without an answer has the status `Unknown`, and
+  the caller decides
+- OCSP (RFC 6960) is not supported. `enable_ocsp` is off by default, and with `true` every check is
+  an error
+- The library checks revocation only where the caller asks for it, not in its TLS connections
 - See the [revocation guide](docs/revocation-guide.md#crl-limits)
 
 **Feature:** `revocation`
