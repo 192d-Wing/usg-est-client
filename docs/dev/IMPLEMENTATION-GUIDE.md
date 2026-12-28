@@ -318,7 +318,8 @@ fn verify_ecdsa_signature(
     let sig = Signature::from_der(signature)
         .map_err(|e| EstError::csr(format!("Invalid ECDSA signature: {}", e)))?;
 
-    // Verify. `verify` hashes `data` itself, with the default hash of the curve.
+    // Verify. `verify` hashes `data` itself, with the default hash of the curve. For
+    // another hash, use `verify_prehash` as `src/ecdsa_verify.rs` does.
     public_key.verify(data, &sig)
         .map(|_| true)
         .map_err(|_| EstError::csr("ECDSA signature verification failed"))

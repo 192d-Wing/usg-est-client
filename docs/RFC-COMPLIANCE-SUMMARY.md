@@ -88,7 +88,7 @@ Two optional features have framework implementations in place but require comple
    - Effort: 2 weeks
 
 2. **CSR Signature Verification** (Implemented)
-   - `verify_csr_signature()`: RSA PKCS#1 v1.5 with SHA-256/384/512, ECDSA P-256 with SHA-256 and P-384 with SHA-384
+   - `verify_csr_signature()`: RSA PKCS#1 v1.5 and ECDSA on P-256 or P-384, with SHA-256/384/512
    - Always used by `simple_enroll_v2` and `simple_reenroll_v2`, not by the first versions
    - The configuration field `verify_csr_signatures` has no effect at present
 

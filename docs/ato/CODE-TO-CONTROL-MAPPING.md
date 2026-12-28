@@ -1028,7 +1028,8 @@ pub struct KeyProtection {
 
 **Security Features**:
 - RFC 5280 compliant path validation
-- Signature verification (RSA-PKCS#1, RSA-PSS, ECDSA)
+- Signature verification (RSA-PKCS#1 v1.5, ECDSA P-256/P-384)
+- A chain ends only at a certificate that is identical to a configured trust anchor
 - Name constraints (DNS, email, URI, directory names)
 - Policy constraints
 - Basic constraints (CA flag, path length)
@@ -1237,7 +1238,7 @@ ENCRYPTED-LOG-v1:<nonce>:<ciphertext>:<mac>
 3. **Signature Verification**: `src/validation.rs:verify_signature()`
    - NIST: SC-13, IA-2
    - STIG: APSC-DV-003235
-   - Algorithms: RSA-PKCS#1 v1.5, RSA-PSS, ECDSA (P-256/P-384)
+   - Algorithms: RSA-PKCS#1 v1.5, ECDSA (P-256/P-384)
 
 4. **Message Authentication**: `src/logging/encryption.rs:verify_mac()`
    - NIST: SC-13, AU-9

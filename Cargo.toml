@@ -25,10 +25,10 @@ native-tls = { version = "0.2", optional = true }
 # TLS
 rustls = "0.23.49"
 # AWS-LC FIPS module (aws-lc-rs). Under the `fips` feature it does TLS (as the rustls
-# provider), the signature checks of certificates, the keys of `AwsLcKeyProvider`,
-# EnvelopedData decryption and SHA-256 fingerprints. These stay outside it: the
-# signature checks of CSRs and CRLs, the keys that `CsrBuilder` makes itself,
-# `SoftwareKeyProvider`, log encryption, the SHA-256 of OCSP requests and the
+# provider), the signature checks of certificates and CRLs, the ECDSA check of CSRs,
+# the keys of `AwsLcKeyProvider`, EnvelopedData decryption and SHA-256 fingerprints.
+# These stay outside it: the RSA check of CSRs, the keys that `CsrBuilder` makes
+# itself, `SoftwareKeyProvider`, log encryption, the SHA-256 of OCSP requests and the
 # certificate fingerprints that `est-enroll` prints.
 # The FIPS module (aws-lc-fips-sys) builds on Linux (x86_64/aarch64) only; Windows
 # uses the CNG FIPS module instead. See docs/fips-compliance.md.

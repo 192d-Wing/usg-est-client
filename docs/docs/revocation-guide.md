@@ -28,30 +28,28 @@ Certificate revocation is the mechanism by which certificates can be invalidated
 - An entity's privileges change
 - A CA is compromised
 
-The `usg-est-client` library provides **production-ready** support for both primary revocation protocols:
+The `usg-est-client` library checks CRLs. Its OCSP support is **not complete**: an OCSP check ends as `Unknown`, so use CRLs (see [Implementation Status](revocation_status.md)).
 
 ### CRL (Certificate Revocation Lists)
 
 - **Type**: Periodically updated list of revoked certificates
 - **Distribution**: Downloaded via HTTP/HTTPS from distribution points
 - **Caching**: Local caching with configurable TTL
-- **Signature Verification**: Full RSA/ECDSA signature validation
+- **Signature Verification**: RSA PKCS#1 v1.5 and ECDSA (P-256, P-384) with SHA-256/384/512
+- **Limits**: See [CRL Limits](#crl-limits)
 - **Best For**: Environments with predictable network access, batch processing
 
 ### OCSP (Online Certificate Status Protocol)
 
 - **Type**: Real-time certificate status queries
-- **Protocol**: RFC 6960 compliant
-- **Response**: Immediate status (good/revoked/unknown)
-- **Best For**: Interactive applications, real-time validation requirements
+- **Protocol**: RFC 6960
+- **State**: Not complete in this library. Checks end as `Unknown`
 
-### Dual-Stack Strategy
+### Checking Order
 
-The library implements an intelligent dual-stack approach:
-
-1. Try OCSP first (faster, real-time)
-2. Fall back to CRL if OCSP unavailable
-3. Configurable hard-fail or soft-fail policy
+1. CRL, if enabled. `Revoked` ends the check
+2. OCSP, if enabled. At present it adds nothing to the result
+3. If the status is still unknown: `Unknown`, or an error with `fail_on_unknown`
 
 ---
 
@@ -68,9 +66,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configure revocation checker
     let config = RevocationConfig::builder()
         .enable_crl(true)
-        .enable_ocsp(true)
+        .enable_ocsp(false)  // Not complete
         .crl_cache_duration(Duration::from_secs(3600))  // 1 hour
-        .ocsp_timeout(Duration::from_secs(10))
         .build();
 
     let checker = RevocationChecker::new(config);
@@ -98,7 +95,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-usg-est-client = { version = "2.1", features = ["revocation"] }
+usg-est-client = { version = "2.2", features = ["revocation"] }
 ```
 
 ---
@@ -141,9 +138,10 @@ usg-est-client = { version = "2.1", features = ["revocation"] }
 ### Data Flow
 
 ```
-Certificate → Extract URLs → Try OCSP → Parse Response → Status
-                ↓
-                └─ (fallback) → Download CRL → Verify Signature → Lookup Serial → Status
+Certificate → Extract CRL URLs → Cache or Download → Verify Signature
+            → Check Issuer, Dates, Extensions → Lookup Serial → Status
+                                                             ↓
+                          (not listed on a partitioned CRL, or CRL refused) → Next URL
 ```
 
 ---
@@ -156,9 +154,37 @@ Certificate → Extract URLs → Try OCSP → Parse Response → Status
 2. Library extracts CRL URLs from the certificate
 3. Downloads CRL via HTTP/HTTPS
 4. Verifies CRL signature using issuer's public key
-5. Looks up certificate serial number in the revocation list
-6. Returns status (valid/revoked)
-7. Caches CRL for future checks
+5. Checks issuer name, `cRLSign`, `thisUpdate`, `nextUpdate` and critical extensions
+6. Looks up certificate serial number in the revocation list
+7. Caches CRL for future checks. Step 5 is repeated each time the cached CRL is used
+8. Returns the status, or tries the next distribution point if the CRL gives no answer
+
+### CRL Limits
+
+| CRL | Result |
+|-----|--------|
+| Complete, current, from the issuer of the certificate | Listed: `Revoked`. Not listed: `Valid` |
+| Partitioned (has an issuing distribution point) | Listed: `Revoked`. Not listed: next distribution point, else `Unknown`. Never `Valid` |
+| Delta CRL or indirect CRL | Refused |
+| No `nextUpdate`, expired, or not yet valid | Refused. No clock tolerance is applied |
+| Unknown critical extension, in the list or in an entry | Refused |
+| Issuer name not encoded exactly as in the certificate | Refused |
+| Larger than 64 MiB | Refused |
+| Entry with the reason `removeFromCRL` for this certificate | Neither `Revoked` nor `Valid` from this CRL |
+
+After a refused CRL the next distribution point is tried. If none is left the status is
+`Unknown`, or an error with `fail_on_unknown`. The reason is written to the log at level
+`warn`; it is not in the result.
+
+**Partitioned CRLs.** Some CAs, public ones among them, split their CRL into parts and mark
+each part with an issuing distribution point. The library does not work out which
+certificates a part covers. It therefore reports a listed certificate as `Revoked`, and does
+not take an unlisted one as valid (RFC 5280 Section 5.2.5). To see whether a CRL is
+partitioned:
+
+```bash
+openssl crl -in crl.der -inform DER -noout -text | grep -A3 "Issuing Distribution Point"
+```
 
 ### CRL Structure
 
@@ -185,14 +211,14 @@ TBSCertList ::= SEQUENCE {
 
 ### CRL Signature Verification
 
-The library implements **production-grade** signature verification:
+The library verifies the signature of every CRL before it is used:
 
 #### Supported Algorithms
 
 | Algorithm | Hash Functions | Status |
 |-----------|---------------|---------|
-| RSA PKCS#1 v1.5 | SHA-256, SHA-384, SHA-512 | ✅ Fully supported |
-| ECDSA | P-256, P-384 | ✅ Fully supported |
+| RSA PKCS#1 v1.5, 1024 bits or more (2048 with `fips`) | SHA-256, SHA-384, SHA-512 | ✅ Supported |
+| ECDSA on P-256 or P-384 | SHA-256, SHA-384, SHA-512 | ✅ Supported |
 | RSA PSS | SHA-256, SHA-384, SHA-512 | ⚠️ Not yet supported |
 | Ed25519 | N/A | ⚠️ Not yet supported |
 
@@ -201,21 +227,18 @@ The library implements **production-grade** signature verification:
 ```rust
 // Internal implementation (simplified)
 fn verify_crl_signature(crl: &CertificateList, issuer: &Certificate) -> Result<()> {
-    // 1. Extract issuer's public key from SPKI
-    let public_key = extract_public_key(&issuer.tbs_certificate.subject_public_key_info)?;
+    // 1. The issuer's public key
+    let spki = issuer.tbs_certificate().subject_public_key_info();
 
-    // 2. Determine signature algorithm
-    match crl.signature_algorithm.oid {
-        RSA_WITH_SHA256 => verify_rsa_sha256(&crl.tbs_cert_list, &crl.signature, &public_key)?,
-        ECDSA_WITH_SHA256 => verify_ecdsa_p256(&crl.tbs_cert_list, &crl.signature, &public_key)?,
-        // ... other algorithms
-    }
-
-    // 3. Re-encode TBSCertList to DER for verification
+    // 2. Encode TBSCertList to DER: these are the signed bytes
     let tbs_der = crl.tbs_cert_list.to_der()?;
 
-    // 4. Verify signature matches
-    verify_signature(&tbs_der, &crl.signature, &public_key)
+    // 3. The OID names the hash, and for ECDSA the key names the curve
+    match crl.signature_algorithm.oid {
+        RSA_SHA256 | RSA_SHA384 | RSA_SHA512 => verify_rsa(&tbs_der, &crl.signature, spki),
+        ECDSA_SHA256 | ECDSA_SHA384 | ECDSA_SHA512 => verify_ecdsa(&tbs_der, &crl.signature, spki),
+        _ => Err(/* unsupported algorithm */),
+    }
 }
 ```
 
@@ -232,10 +255,12 @@ let config = RevocationConfig::builder()
 
 **Cache Behavior**:
 
-- CRLs are cached by URL (distribution point)
+- CRLs are cached by URL (distribution point). An entry answers only for the issuer key that verified it
 - Cache entries expire based on `crl_cache_duration`
 - Cache also respects CRL's `nextUpdate` field (whichever is sooner)
-- LRU eviction when `max_entries` is reached
+- Partitioned CRLs are cached like others
+- The oldest entry is removed when `crl_cache_max_entries` is reached
+- The limit counts entries, not bytes: with up to 64 MiB for each CRL, the default of 100 allows 6.4 GB of encoded CRLs in the worst case, and more once parsed
 - Thread-safe with async locking
 
 **Manual Cache Management**:
@@ -243,10 +268,6 @@ let config = RevocationConfig::builder()
 ```rust
 // Clear entire cache
 checker.clear_cache().await;
-
-// Cache statistics (if available)
-let stats = checker.cache_stats().await;
-println!("Hit rate: {:.2}%", stats.hit_rate * 100.0);
 ```
 
 ### CRL Configuration
@@ -256,7 +277,7 @@ RevocationConfig::builder()
     .enable_crl(true)
     .crl_cache_duration(Duration::from_secs(3600))
     .crl_cache_max_entries(100)
-    .crl_timeout(Duration::from_secs(30))  // Download timeout
+    .ocsp_timeout(Duration::from_secs(30))  // Also the timeout of CRL downloads
     .build()
 ```
 
@@ -264,15 +285,18 @@ RevocationConfig::builder()
 
 ## OCSP (Online Certificate Status Protocol)
 
+> **State:** OCSP support is not complete. A check ends as `Unknown`, also when the responder
+> answers "good" or "revoked". This chapter describes the protocol and the existing parts.
+> Use CRLs to decide about a certificate, and set `.enable_ocsp(false)`.
+
 ### How OCSP Works
 
 1. **Certificate includes Authority Information Access** extension (OID 1.3.6.1.5.5.7.1.1)
 2. Library extracts OCSP responder URL
 3. Builds OCSP request with certificate identifier (CertID)
 4. Sends HTTP POST to OCSP responder
-5. Parses nested OCSP response structure
-6. Extracts certificate status
-7. Returns status immediately (no caching by default)
+5. Reads at most 100 KiB of the response; malformed or truncated responses are errors
+6. Not complete: the certificate status of the response. The result is `Unknown`
 
 ### OCSP Request Structure
 
@@ -313,7 +337,7 @@ OCSPResponse
                   └─ CertStatus [0] [1] [2]
 ```
 
-The library uses a **custom SimpleDerParser** to reliably parse these structures:
+The library uses a **custom SimpleDerParser** for these structures:
 
 ```rust
 // Simplified example
@@ -354,11 +378,11 @@ Context-specific tags indicate certificate status:
 
 ### OCSP Response Codes
 
-The library handles all RFC 6960 response status codes:
+The library handles the RFC 6960 response status codes as follows. In `check_revocation` each error ends as `Unknown`:
 
 | Code | Status | Handling |
 |------|--------|----------|
-| 0 | successful | Parse response and extract status |
+| 0 | successful | Not complete, ends as `Unknown` |
 | 1 | malformedRequest | Return error |
 | 2 | internalError | Return error |
 | 3 | tryLater | Return Unknown (soft-fail) |
@@ -386,15 +410,13 @@ pub struct RevocationConfig {
     pub enable_crl: bool,
     pub crl_cache_duration: Duration,
     pub crl_cache_max_entries: usize,
-    pub crl_timeout: Duration,
 
     // OCSP settings
     pub enable_ocsp: bool,
-    pub ocsp_timeout: Duration,
+    pub ocsp_timeout: Duration,  // Also the timeout of CRL downloads
 
     // Policy settings
     pub fail_on_unknown: bool,  // Hard-fail vs soft-fail
-    pub check_order: CheckOrder,  // OCSP-first or CRL-first
 }
 ```
 
@@ -406,15 +428,13 @@ let config = RevocationConfig::builder()
     .enable_crl(true)
     .crl_cache_duration(Duration::from_secs(3600))
     .crl_cache_max_entries(100)
-    .crl_timeout(Duration::from_secs(30))
 
     // OCSP settings
-    .enable_ocsp(true)
-    .ocsp_timeout(Duration::from_secs(10))
+    .enable_ocsp(false)  // Not complete
+    .ocsp_timeout(Duration::from_secs(10))  // Also the timeout of CRL downloads
 
     // Policy
-    .fail_on_unknown(false)  // Soft-fail mode
-    .check_order(CheckOrder::OcspFirst)  // Try OCSP before CRL
+    .fail_on_unknown(false)  // Soft-fail mode (default)
 
     .build();
 ```
@@ -426,8 +446,9 @@ let config = RevocationConfig::builder()
 **Hard-Fail** (`fail_on_unknown = true`):
 
 - Rejects certificates if revocation status cannot be determined
-- Maximum security posture
-- May impact availability if revocation services are down
+- Also rejects them if the CRL server is down or its CRL is refused
+- Suits CAs that publish a complete CRL. **If a CA publishes only partitioned CRLs, every
+  certificate that is not revoked is rejected**, because its status stays `Unknown`
 
 ```rust
 let config = RevocationConfig::builder()
@@ -447,9 +468,10 @@ match checker.check_revocation(&cert, &issuer).await {
 
 **Soft-Fail** (`fail_on_unknown = false`):
 
-- Allows certificates if revocation status cannot be determined
-- Better availability
-- Logs warnings for unknown status
+- Returns `Unknown` if revocation status cannot be determined. Your code decides what that
+  means; code that only looks for `Revoked` accepts the certificate
+- Better availability, and the only usable mode with CAs that publish only partitioned CRLs
+- Refused CRLs and failed downloads are logged at level `warn`
 
 ```rust
 let config = RevocationConfig::builder()
@@ -469,29 +491,7 @@ match result.status {
 
 #### Check Order
 
-**OCSP-First** (default):
-
-- Tries OCSP before CRL
-- Faster for real-time validation
-- Falls back to CRL if OCSP unavailable
-
-**CRL-First**:
-
-- Tries CRL before OCSP
-- Better for batch processing
-- Falls back to OCSP if CRL unavailable
-
-```rust
-// OCSP-first (default)
-let config = RevocationConfig::builder()
-    .check_order(CheckOrder::OcspFirst)
-    .build();
-
-// CRL-first
-let config = RevocationConfig::builder()
-    .check_order(CheckOrder::CrlFirst)
-    .build();
-```
+CRLs are checked first, then OCSP if it is enabled. The order cannot be configured.
 
 ---
 
@@ -575,7 +575,7 @@ async fn monitor_certificate_revocation(
 ) {
     let config = RevocationConfig::builder()
         .enable_crl(true)
-        .enable_ocsp(true)
+        .enable_ocsp(false)  // Not complete
         .build();
 
     let checker = RevocationChecker::new(config);
@@ -601,36 +601,22 @@ async fn monitor_certificate_revocation(
 }
 ```
 
-### Pattern 4: Custom Fallback Logic
+### Pattern 4: Decide About Unknown
 
 ```rust
-async fn check_with_custom_fallback(
+/// Hard-fail for CAs with a complete CRL, a decision of your own for the others.
+async fn is_acceptable(
+    checker: &RevocationChecker,  // fail_on_unknown(false)
     cert: &Certificate,
     issuer: &Certificate,
-) -> Result<RevocationStatus> {
-    // Try OCSP only first
-    let ocsp_config = RevocationConfig::builder()
-        .enable_crl(false)
-        .enable_ocsp(true)
-        .ocsp_timeout(Duration::from_secs(5))
-        .build();
-
-    let ocsp_checker = RevocationChecker::new(ocsp_config);
-
-    match ocsp_checker.check_revocation(cert, issuer).await {
-        Ok(result) if result.status != RevocationStatus::Unknown => {
-            return Ok(result.status);
-        },
-        _ => {
-            // Fall back to CRL
-            let crl_config = RevocationConfig::builder()
-                .enable_crl(true)
-                .enable_ocsp(false)
-                .build();
-
-            let crl_checker = RevocationChecker::new(crl_config);
-            let result = crl_checker.check_revocation(cert, issuer).await?;
-            Ok(result.status)
+    issuer_has_complete_crl: bool,
+) -> Result<bool> {
+    match checker.check_revocation(cert, issuer).await?.status {
+        RevocationStatus::Valid => Ok(true),
+        RevocationStatus::Revoked => Ok(false),
+        RevocationStatus::Unknown => {
+            warn!("Revocation status unknown");
+            Ok(!issuer_has_complete_crl)
         }
     }
 }
@@ -688,98 +674,35 @@ async fn prewarm_crl_cache(checker: &RevocationChecker) {
 }
 ```
 
-### OCSP Optimization
+### OCSP
 
-1. **Timeout Tuning**:
-
-```rust
-// Fast fail for interactive applications
-.ocsp_timeout(Duration::from_secs(5))
-
-// Longer timeout for batch processing
-.ocsp_timeout(Duration::from_secs(15))
-```
-
-2. **Connection Pooling**:
-
-   The library uses `reqwest` which automatically pools connections to OCSP responders.
-
-3. **Response Caching** (optional):
-
-```rust
-// Cache OCSP responses (not built-in, implement if needed)
-struct OcspCache {
-    cache: Arc<RwLock<HashMap<SerialNumber, (RevocationStatus, Instant)>>>,
-    ttl: Duration,
-}
-```
+OCSP support is not complete. `.enable_ocsp(false)` saves a request that cannot give an answer.
 
 ---
 
 ## Error Handling
 
-### Error Types
+### Results and Errors
 
-```rust
-pub enum EstError {
-    // Network errors
-    Http(reqwest::Error),
-
-    // Parsing errors
-    CertificateParsing(String),
-    CmsParsing(String),
-
-    // Revocation-specific errors
-    RevocationCheckFailed(String),
-    OcspError(String),
-    CrlError(String),
-
-    // Operational errors
-    Operational(String),
-}
-```
-
-### Handling Revocation Errors
+`check_revocation` returns an error only with `fail_on_unknown(true)`, when the status could
+not be determined. Otherwise a failed or refused CRL ends as `Unknown`. Why a CRL was refused
+is in the log, not in `result.errors`.
 
 ```rust
 match checker.check_revocation(&cert, &issuer).await {
-    Ok(result) => {
-        match result.status {
-            RevocationStatus::Valid => {
-                info!("Certificate is valid");
-            },
-            RevocationStatus::Revoked => {
-                error!("Certificate is REVOKED!");
-                if let Some(reason) = result.revocation_reason {
-                    error!("Revocation reason: {}", reason);
-                }
-                if let Some(date) = result.revocation_date {
-                    error!("Revoked on: {:?}", date);
-                }
-                return Err(EstError::CertificateValidation(
-                    "Certificate revoked".into()
-                ));
-            },
-            RevocationStatus::Unknown => {
-                warn!("Revocation status unknown");
-                // Decide based on policy
-            }
+    Ok(result) => match result.status {
+        RevocationStatus::Valid => info!("Certificate is not revoked"),
+        RevocationStatus::Revoked => {
+            error!("Certificate is REVOKED!");
+            return Err(EstError::operational("Certificate revoked"));
+        }
+        RevocationStatus::Unknown => {
+            warn!("Revocation status unknown");
+            // Decide based on policy
         }
     },
-    Err(EstError::Http(e)) => {
-        warn!("Network error during revocation check: {}", e);
-        // Retry or soft-fail
-    },
-    Err(EstError::OcspError(e)) => {
-        warn!("OCSP error: {}", e);
-        // Fall back to CRL
-    },
-    Err(EstError::CrlError(e)) => {
-        warn!("CRL error: {}", e);
-        // Fall back to OCSP or soft-fail
-    },
     Err(e) => {
-        error!("Revocation check failed: {}", e);
+        error!("Revocation status could not be determined: {}", e);
         return Err(e);
     }
 }
@@ -818,22 +741,18 @@ async fn check_with_retry(
 
 1. **Always Verify Signatures**:
 
-   The library does this automatically for both CRL and OCSP responses.
+   The library does this automatically for CRLs. Do not rely on OCSP results: that support is
+   not complete.
 
-2. **Use HTTPS for Distribution Points**:
+2. **Know Your CRLs**:
 
-```rust
-// Validate CRL/OCSP URLs
-fn is_secure_url(url: &str) -> bool {
-    url.starts_with("https://")
-}
-```
+   Check whether each CA publishes a complete CRL, a partitioned one, or both, before you turn on
+   `fail_on_unknown`. CRLs are signed, so plain HTTP distribution points are normal.
 
 3. **Implement Timeouts**:
 
 ```rust
-.ocsp_timeout(Duration::from_secs(10))
-.crl_timeout(Duration::from_secs(30))
+.ocsp_timeout(Duration::from_secs(30))  // OCSP requests and CRL downloads
 ```
 
 4. **Monitor Revocation Failures**:
@@ -853,6 +772,8 @@ let config = RevocationConfig::builder()
     .build();
 ```
 
+   This needs CAs with a complete CRL, see [Hard-Fail vs Soft-Fail](#hard-fail-vs-soft-fail).
+
 ### Performance Best Practices
 
 1. **Cache Aggressively**:
@@ -861,21 +782,11 @@ let config = RevocationConfig::builder()
 .crl_cache_duration(Duration::from_secs(3600))
 ```
 
-2. **Use OCSP for Interactive, CRL for Batch**:
-
-```rust
-// Interactive
-.check_order(CheckOrder::OcspFirst)
-
-// Batch
-.check_order(CheckOrder::CrlFirst)
-```
-
-3. **Parallelize Batch Checks**:
+2. **Parallelize Batch Checks**:
 
    Use `join_all` or similar for concurrent checking.
 
-4. **Pre-warm Critical CRLs**:
+3. **Pre-warm Critical CRLs**:
 
    Download and cache CRLs for frequently validated certificates.
 
@@ -910,29 +821,19 @@ metrics.gauge("revocation_check_duration_ms", duration.as_millis());
 
 ### Common Issues
 
-#### Issue: "OCSP responder not responding"
+#### Issue: "Certificate revocation status could not be determined"
 
-**Symptoms**: OCSP checks timeout or fail
+**Symptoms**: An error with `fail_on_unknown(true)`, or status `Unknown` without it
 
 **Solutions**:
 
-1. Check network connectivity to OCSP responder:
-
-```bash
-curl -I https://ocsp.example.com
-```
-
-2. Increase timeout:
-
-```rust
-.ocsp_timeout(Duration::from_secs(20))
-```
-
-3. Enable CRL fallback:
-
-```rust
-.enable_crl(true)
-```
+1. Look for `Failed to download/check CRL` in the log (level `warn`). It gives the reason,
+   for example `CRL has expired` or `CRL has no nextUpdate`.
+2. If nothing was refused, look for `Partitioned CRL` (level `debug`). The CA then publishes
+   partitioned CRLs, and an unlisted certificate stays `Unknown`. Turn `fail_on_unknown` off
+   and handle `Unknown` in your code.
+3. Check the system clock for `CRL is not yet valid` and `CRL has expired`.
+4. Raise `ocsp_timeout` if a large CRL does not arrive in time.
 
 #### Issue: "CRL signature verification failed"
 
@@ -956,7 +857,7 @@ openssl crl -in crl.der -inform DER -noout -text | grep "Signature Algorithm"
 
 #### Issue: "Certificate serial number not found in CRL"
 
-**Symptoms**: Status returns Unknown when it should be revoked
+**Symptoms**: Status is `Valid` or `Unknown` when it should be `Revoked`
 
 **Solutions**:
 
@@ -1023,12 +924,12 @@ tracing_subscriber::fmt()
 Look for these log messages:
 
 ```
-DEBUG check_revocation: Starting revocation check
-DEBUG extract_ocsp_url: Found OCSP URL: https://ocsp.example.com
-DEBUG create_ocsp_request: Building OCSP request
-DEBUG parse_ocsp_response: Parsing OCSP response (1234 bytes)
-DEBUG check_crl: Downloading CRL from: http://crl.example.com/ca.crl
-DEBUG verify_crl_signature: Verifying CRL signature with RSA-SHA256
+DEBUG Performing CRL check
+DEBUG Downloading CRL from: http://crl.example.com/ca.crl
+DEBUG CRL ECDSA signature verified successfully
+DEBUG Partitioned CRL from http://crl.example.com/part1.crl does not list the certificate
+WARN  Failed to download/check CRL from http://crl.example.com/ca.crl: ...
+INFO  CRL check result: Valid
 ```
 
 ---
@@ -1050,7 +951,7 @@ impl RevocationChecker {
         &self,
         cert: &Certificate,
         issuer: &Certificate,
-    ) -> Result<RevocationResult>;
+    ) -> Result<RevocationCheckResult>;
 
     pub async fn clear_cache(&self);
 }
@@ -1064,10 +965,8 @@ pub struct RevocationConfig {
     pub enable_ocsp: bool,
     pub crl_cache_duration: Duration,
     pub crl_cache_max_entries: usize,
-    pub crl_timeout: Duration,
-    pub ocsp_timeout: Duration,
+    pub ocsp_timeout: Duration,  // Also the timeout of CRL downloads
     pub fail_on_unknown: bool,
-    pub check_order: CheckOrder,
 }
 
 impl RevocationConfig {
@@ -1075,14 +974,16 @@ impl RevocationConfig {
 }
 ```
 
-### RevocationResult
+### RevocationCheckResult
 
 ```rust
-pub struct RevocationResult {
+pub struct RevocationCheckResult {
     pub status: RevocationStatus,
-    pub method_used: Option<RevocationMethod>,
-    pub revocation_date: Option<DateTime>,
-    pub revocation_reason: Option<String>,
+    pub crl_checked: bool,
+    pub ocsp_checked: bool,
+    pub crl_status: Option<RevocationStatus>,
+    pub ocsp_status: Option<RevocationStatus>,
+    pub errors: Vec<String>,
 }
 ```
 
@@ -1090,27 +991,9 @@ pub struct RevocationResult {
 
 ```rust
 pub enum RevocationStatus {
-    Valid,    // Certificate is not revoked
+    Valid,    // A complete, current CRL does not list the certificate
     Revoked,  // Certificate is revoked
     Unknown,  // Status could not be determined
-}
-```
-
-### RevocationMethod
-
-```rust
-pub enum RevocationMethod {
-    Crl,   // Status determined via CRL
-    Ocsp,  // Status determined via OCSP
-}
-```
-
-### CheckOrder
-
-```rust
-pub enum CheckOrder {
-    OcspFirst,  // Try OCSP before CRL (default)
-    CrlFirst,   // Try CRL before OCSP
 }
 ```
 
@@ -1144,6 +1027,5 @@ pub enum CheckOrder {
 
 ---
 
-**Last Updated**: 2026-01-12
-**Library Version**: 2.2.0
-**Revocation Implementation**: Production-ready (Phase 10.2.2)
+**Last Updated**: 2026-12-27
+**Revocation Implementation**: CRL with the [limits](#crl-limits) above; OCSP not complete

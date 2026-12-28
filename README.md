@@ -46,7 +46,7 @@ A Rust implementation of an **RFC 7030 compliant EST (Enrollment over Secure Tra
 - 🔒 **Hardware Security Module (HSM) Integration** - Trait-based abstraction for secure key storage
 - ✅ **Certificate Chain Validation** - RFC 5280 path validation
 - 📊 **Metrics and Monitoring** - Operation tracking and performance metrics
-- 🚫 **Certificate Revocation** - CRL and OCSP support frameworks
+- 🚫 **Certificate Revocation** - CRL checking with RSA and ECDSA signatures; OCSP support is not complete
 - 🔐 **Encrypted Private Keys** - CMS EnvelopedData decryption
 
 ### Design Philosophy
@@ -214,7 +214,7 @@ usg-est-client = { version = "2.1", default-features = false, features = ["csr-g
 | `renewal` | ❌ | Automatic certificate renewal scheduler |
 | `validation` | ❌ | RFC 5280 certificate chain validation |
 | `metrics` | ❌ | Operation metrics collection |
-| `revocation` | ❌ | CRL and OCSP revocation checking |
+| `revocation` | ❌ | CRL revocation checking (OCSP support is not complete) |
 | `enveloped` | ❌ | CMS EnvelopedData decryption |
 | `fips` | ❌ | TLS and most PKI operations in the AWS-LC FIPS module, Linux only; see [what runs in the module](docs/fips-compliance.md#what-runs-in-the-module) |
 | `windows` | ❌ | Windows platform integration (CNG key provider, certificate store, DPAPI, TPM) |

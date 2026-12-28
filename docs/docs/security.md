@@ -620,7 +620,32 @@ The validation module verifies certificate signatures in the chain:
 | ECDSA with SHA-384 | 1.2.840.10045.4.3.3 |
 | ECDSA with SHA-512 | 1.2.840.10045.4.3.4 |
 
-**Note:** Full cryptographic signature verification requires additional dependencies (rsa, ecdsa crates). The current implementation validates algorithm and structure.
+- RSA means PKCS#1 v1.5. The key needs at least 1024 bits, or 2048 bits with the `fips`
+  feature. RSA-PSS is not supported.
+- ECDSA works on P-256 and P-384 with each of the three hashes. With the `fips` feature only
+  P-256 with SHA-256 and P-384 with SHA-384 are accepted.
+- Every other algorithm, curve or key type is an error.
+
+### Trust Anchors
+
+A chain ends only at a certificate that is **identical** to a configured trust anchor. The
+same name or the same key is not enough.
+
+- Anchors are searched before the intermediates that you pass to `validate()`.
+- An anchor need not be self-signed: a configured intermediate CA ends the chain.
+- A self-issued certificate (subject equals issuer) that is not an anchor is refused.
+
+This matters when a CA renews its certificate:
+
+| Change at the CA | What to configure |
+|------------------|-------------------|
+| The root is issued again with the same key | Certificates below it still validate through the old anchor until that expires. The new root certificate itself is accepted only once it is an anchor. Replace the anchor |
+| The root gets a new key under the same name | Replace the anchor when the certificates in use come from the new key. Key rollover certificates (RFC 5280 Section 6.1) are not followed |
+| A sub-CA that is configured as an anchor gets a new key under the same name | Replace the anchor. The old one is found first, and the chain is refused even if the new sub-CA certificate is among the intermediates |
+
+Only one path is tried: if several certificates have the issuer's name, the first one counts.
+With two anchors of the same name, only the first is used, so do not keep the old and the new
+one in the same validator.
 
 ### Validation Benefits
 
@@ -852,7 +877,7 @@ For Common Criteria evaluation:
 
 ## Certificate Revocation
 
-Certificate revocation is essential for invalidating certificates before their natural expiration date. This library provides framework support for both CRL (Certificate Revocation Lists) and OCSP (Online Certificate Status Protocol).
+Certificate revocation is essential for invalidating certificates before their natural expiration date. This library checks CRLs (Certificate Revocation Lists). Its OCSP (Online Certificate Status Protocol) support is not complete: an OCSP check ends as `Unknown`. The full description is in the [revocation guide](revocation-guide.md).
 
 ### Revocation Overview
 
@@ -864,7 +889,7 @@ use usg_est_client::revocation::{RevocationChecker, RevocationConfig};
 // Create revocation checker
 let config = RevocationConfig::builder()
     .enable_crl(true)
-    .enable_ocsp(true)
+    .enable_ocsp(false)  // Not complete
     .crl_cache_duration(Duration::from_secs(3600))
     .build();
 
@@ -908,12 +933,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         result if result.status == RevocationStatus::Revoked => {
             println!("Certificate is REVOKED!");
-            if let Some(reason) = result.revocation_reason {
-                println!("Reason: {}", reason);
-            }
         }
         result if result.status == RevocationStatus::Unknown => {
-            println!("Revocation status unknown (CRL unavailable?)");
+            println!("Revocation status unknown (CRL unavailable, refused or partitioned)");
         }
         _ => {}
     }
@@ -922,69 +944,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-#### Example 2: OCSP-Only Checking
+#### Example 2: OCSP
 
-```rust
-use usg_est_client::revocation::{RevocationChecker, RevocationConfig};
-use std::time::Duration;
+OCSP-only checking is not useful at present, because the check ends as `Unknown`. Use CRLs.
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Configure for OCSP-only checking (faster, real-time)
-    let config = RevocationConfig::builder()
-        .enable_crl(false)
-        .enable_ocsp(true)
-        .ocsp_timeout(Duration::from_secs(10))  // 10 second timeout
-        .build();
+#### Example 3: CRL and OCSP Together
 
-    let checker = RevocationChecker::new(config);
-
-    let cert = load_certificate("end_entity.pem")?;
-    let issuer = load_certificate("ca.pem")?;
-
-    // OCSP provides real-time status
-    let result = checker.check_revocation(&cert, &issuer).await?;
-
-    println!("Status: {:?}", result.status);
-    println!("Checked via: {:?}", result.method_used);  // Will show "OCSP"
-
-    Ok(())
-}
-```
-
-#### Example 3: Dual-Stack (OCSP → CRL Fallback)
-
-```rust
-use usg_est_client::revocation::{RevocationChecker, RevocationConfig};
-use std::time::Duration;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Configure for dual-stack: try OCSP first, fall back to CRL
-    let config = RevocationConfig::builder()
-        .enable_crl(true)
-        .enable_ocsp(true)
-        .ocsp_timeout(Duration::from_secs(5))      // Fast OCSP timeout
-        .crl_cache_duration(Duration::from_secs(3600))
-        .fail_on_unknown(false)  // Soft-fail mode
-        .build();
-
-    let checker = RevocationChecker::new(config);
-
-    let cert = load_certificate("end_entity.pem")?;
-    let issuer = load_certificate("ca.pem")?;
-
-    // Checker tries OCSP first, falls back to CRL if OCSP fails
-    let result = checker.check_revocation(&cert, &issuer).await?;
-
-    match result.method_used {
-        Some(method) => println!("Status determined via: {:?}", method),
-        None => println!("Could not determine status (soft-fail allowed)"),
-    }
-
-    Ok(())
-}
-```
+With both enabled, CRLs are checked first and OCSP second. OCSP adds nothing to the result
+until its support is complete, so `.enable_ocsp(false)` only saves a request.
 
 #### Example 4: DoD PKI Validation with Revocation
 
@@ -1051,7 +1018,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Hard-fail configuration: reject certificates if status unknown
     let config = RevocationConfig::builder()
         .enable_crl(true)
-        .enable_ocsp(true)
+        .enable_ocsp(false)      // Not complete
         .fail_on_unknown(true)   // Reject if revocation status cannot be determined
         .ocsp_timeout(Duration::from_secs(5))
         .crl_cache_duration(Duration::from_secs(1800))
@@ -1133,18 +1100,16 @@ fn load_dod_root_certificates() -> Result<Vec<x509_cert::Certificate>, Box<dyn s
 #### How CRL Works
 
 1. CA publishes a signed list of revoked certificates
-2. Client downloads CRL from distribution points
-3. Client checks if certificate serial number is in the list
-4. CRL is cached locally for efficiency
+2. Client downloads CRL from distribution points, at most 64 MiB
+3. Client verifies the signature, issuer name, dates and critical extensions
+4. Client checks if certificate serial number is in the list
+5. CRL is cached locally for efficiency, and step 3 is repeated for issuer name, dates and
+   extensions each time the cached CRL is used
 
 #### CRL Distribution Points
 
-CRLs are referenced in certificates via the CRL Distribution Points extension (OID 2.5.29.31):
-
-```rust
-// The library automatically extracts CRL URLs from certificates
-let crl_urls = checker.extract_crl_urls(&cert)?;
-```
+CRLs are referenced in certificates via the CRL Distribution Points extension (OID 2.5.29.31).
+The library reads the URLs from the certificate and tries them in order.
 
 #### CRL Caching
 
@@ -1159,78 +1124,36 @@ let config = RevocationConfig::builder()
 
 **Cache Strategy:**
 
-- CRLs are cached by URL
+- CRLs are cached by URL, and answer only for the issuer key that verified them
 - Cache entries expire based on `crl_cache_duration`
 - Cache is also checked against CRL's `nextUpdate` field
 - Manual cache clear: `checker.clear_cache().await`
 
-#### CRL Security Considerations
+#### What Is Checked
 
-✅ **Best Practices:**
-
-- Always verify CRL signature against issuing CA
-- Check CRL's `thisUpdate` and `nextUpdate` fields
-- Use HTTPS for CRL distribution points when possible
-- Implement cache refresh before `nextUpdate` time
-- Monitor for unusually large CRL sizes (potential DoS)
-
-❌ **Security Risks:**
-
-- Unverified CRL signatures can be forged
-- Stale CRLs may not reflect recent revocations
-- Large CRLs can cause memory/bandwidth exhaustion
-- HTTP CRL distribution points can be tampered with
+The library checks each CRL before use and refuses it if one of these fails: signature of the
+issuer, issuer name, `cRLSign` in the key usage of the issuer, `thisUpdate`, `nextUpdate`
+(which must be present), and unknown critical extensions. Keep the system clock correct: no
+tolerance is applied.
 
 #### CRL Limitations
 
-- **Scale**: CRLs grow as more certificates are revoked
-- **Freshness**: Only as current as last download
-- **Bandwidth**: Full CRL download required (Delta CRLs help but add complexity)
-- **Privacy**: Client may leak certificate serial numbers to CRL server
+- **Partitioned CRLs**: a listed certificate is `Revoked`, an unlisted one is never `Valid`
+  through such a CRL. If a CA publishes only partitioned CRLs, unlisted certificates stay
+  `Unknown`
+- **Not supported**: delta CRLs, indirect CRLs, CRLs without `nextUpdate`, CRLs over 64 MiB.
+  They are refused and count as no answer
+- **Freshness**: Only as current as the last download
+- **Memory**: `crl_cache_max_entries` counts CRLs, not bytes. Set it to the number of CAs in use
+
+See [CRL Limits](revocation-guide.md#crl-limits) for the full table.
 
 ### OCSP (Online Certificate Status Protocol)
 
-#### How OCSP Works
-
-1. Client extracts OCSP responder URL from certificate
-2. Client sends real-time status request to OCSP responder
-3. Responder returns signed status (good/revoked/unknown)
-4. Client validates response signature
-
-#### OCSP Responder URLs
-
-OCSP endpoints are referenced in certificates via the Authority Information Access extension (OID 1.3.6.1.5.5.7.1.1):
-
-```rust
-// The library automatically extracts OCSP URLs from certificates
-let ocsp_url = checker.extract_ocsp_url(&cert)?;
-```
-
-#### OCSP Configuration
-
-```rust
-let config = RevocationConfig::builder()
-    .enable_ocsp(true)
-    .ocsp_timeout(Duration::from_secs(10))  // Request timeout
-    .build();
-```
-
-#### OCSP Security Considerations
-
-✅ **Best Practices:**
-
-- Always verify OCSP response signature
-- Use nonces to prevent replay attacks
-- Implement reasonable timeouts (5-10 seconds)
-- Use HTTPS for OCSP responders
-- Validate response timestamps
-- Check response's `thisUpdate` and `nextUpdate`
-
-❌ **Security Risks:**
-- Unverified OCSP responses can be forged
-- Replay attacks without nonces
-- Privacy: OCSP request reveals which certificate you're checking
-- Availability: Real-time dependency on OCSP responder
+OCSP support is not complete. The library builds a request, sends it and reads at most 100 KiB
+of the response, but the check ends as `Unknown`, whatever the responder answers. Do not rely
+on OCSP to detect a revoked certificate: use CRLs. `RevocationConfig` enables OCSP by default;
+`.enable_ocsp(false)` avoids the request.
 
 #### OCSP Stapling
 
@@ -1255,8 +1178,9 @@ let config = RevocationConfig::builder()
     .build();
 ```
 
-- Pros: Maximum security
-- Cons: May block valid certificates if revocation service is unavailable
+- Pros: No certificate passes without an answer
+- Cons: Blocks valid certificates if the CRL is unavailable or refused, and **every unrevoked
+  certificate of a CA that publishes only partitioned CRLs**
 
 **Soft-Fail (Permissive):**
 
@@ -1266,114 +1190,35 @@ let config = RevocationConfig::builder()
     .build();
 ```
 
-- Pros: Better availability
-- Cons: Revoked certificates may be accepted if revocation service is down
+- Pros: Better availability, and usable with partitioned CRLs
+- Cons: Revoked certificates may be accepted if the CRL is unavailable or refused. Your code
+  has to handle `Unknown`
 
 #### Recommended Strategy
 
-For most production systems:
-
-```rust
-let config = RevocationConfig::builder()
-    .enable_crl(true)        // Enable CRL checking
-    .enable_ocsp(true)       // Enable OCSP checking
-    .fail_on_unknown(false)  // Soft-fail for availability
-    .crl_cache_duration(Duration::from_secs(3600))
-    .ocsp_timeout(Duration::from_secs(10))
-    .build();
-```
-
-**Checking Order:**
-
-1. Try OCSP first (faster, more current)
-2. Fall back to CRL if OCSP fails
-3. Return Unknown if both fail (soft-fail mode)
-
-#### High-Security Environments
-
-For environments requiring maximum security:
+If every CA in use publishes a complete CRL that is within the limits above:
 
 ```rust
 let config = RevocationConfig::builder()
     .enable_crl(true)
-    .enable_ocsp(true)
+    .enable_ocsp(false)      // Not complete
     .fail_on_unknown(true)   // Hard-fail: reject unknown status
-    .ocsp_timeout(Duration::from_secs(5))
+    .crl_cache_duration(Duration::from_secs(3600))
     .build();
 ```
+
+If a CA publishes only partitioned CRLs, use `.fail_on_unknown(false)`, refuse `Revoked`, and
+log and alert on `Unknown`.
+
+**Checking Order:** CRL first, then OCSP if enabled, then `Unknown` or an error, depending on
+`fail_on_unknown`.
 
 Monitor revocation check failures and have fallback procedures for legitimate outages.
 
 ### Implementation Status
 
-The revocation checking implementation is **production-ready** with full CRL and OCSP support:
-
-✅ **Fully Implemented:**
-
-- **Configuration API**: Complete `RevocationConfig` with all options
-- **CRL Support**: Full implementation
-  - HTTP/HTTPS CRL download via `reqwest`
-  - CRL parsing (DER format) with `x509-cert` crate
-  - **RSA signature verification** (SHA-256, SHA-384, SHA-512)
-  - **ECDSA signature verification** (P-256, P-384)
-  - Certificate serial number lookup in CRL
-  - CRL cache with TTL and size limits
-  - Proper handling of `thisUpdate` and `nextUpdate`
-- **OCSP Support**: Full implementation (RFC 6960)
-  - OCSP request builder with CertID construction
-  - SHA-256 issuer name and key hashing
-  - HTTP POST to OCSP responders
-  - OCSP response parsing (5+ levels of nested ASN.1)
-  - Certificate status extraction (good/revoked/unknown)
-  - Context-specific tag handling
-  - All OCSP response status codes supported
-- **Dual-Stack Strategy**: Automatic OCSP→CRL fallback
-- **DoD PKI Integration**: Async validation with revocation
-- **Security**: Production-grade cryptographic verification
-
-#### Implementation Details
-
-**CRL Signature Verification ([src/revocation.rs:450](../../src/revocation.rs#L450)):**
-
-- Reuses cryptographic code from certificate validation module
-- Supports RSA PKCS#1 v1.5 signatures (SHA-256/384/512)
-- Supports ECDSA signatures (P-256, P-384 curves)
-- Extracts issuer public key from SPKI
-- Verifies TBSCertList encoding and signature
-- Comprehensive error messages for debugging
-
-**OCSP Implementation ([src/revocation.rs:1001-1283](../../src/revocation.rs#L1001-L1283)):**
-
-- Custom `SimpleDerParser` for reliable ASN.1 parsing (122 lines)
-- Builds RFC 6960 compliant OCSP requests
-- Parses complete response structures:
-  - OCSPResponse → ResponseBytes → BasicOCSPResponse → ResponseData → SingleResponse
-- Maps OCSP status codes to `RevocationStatus`:
-  - `[0]` good → `Valid`
-  - `[1]` revoked → `Revoked`
-  - `[2]` unknown → `Unknown`
-- Handles all OCSP error codes (malformed, internal error, try later, etc.)
-
-**DoD PKI Integration ([src/dod/validation.rs:481-558](../../src/dod/validation.rs#L481-L558)):**
-
-- `validate_async()` method for async revocation checking
-- Validates each certificate in chain (except self-signed roots)
-- Feature-gated under `revocation` feature
-- Maintains backward compatibility with sync `validate()` method
-- Returns detailed errors when certificates are revoked
-
-#### Production Readiness
-
-The revocation system is ready for production use:
-
-- ✅ All cryptographic operations implemented and tested
-- ✅ 52 tests passing (including 3 revocation-specific tests)
-- ✅ RFC 5280 and RFC 6960 compliant
-- ✅ Security-audited signature verification
-- ✅ Comprehensive error handling
-- ✅ DoD PKI compliance ready
-
-**Completed:** 2026-01-12 (Commits: c5e3681, 81c8811, 5999c58, 1bd4625)
+CRL checking is implemented for RSA and ECDSA signatures, with the limits above. OCSP is not
+complete. Details and the tests are in [Revocation Implementation Status](revocation_status.md).
 
 ### Monitoring and Alerting
 
@@ -1439,14 +1284,13 @@ async fn test_ocsp_revoked_response() {
 
 Before enabling revocation checking in production:
 
-- [ ] CRL signature verification implemented
-- [ ] OCSP response signature verification implemented
-- [ ] OCSP nonce support enabled
+- [ ] Type of CRL known for each CA: complete or partitioned
+- [ ] OCSP not relied on
 - [ ] Timeouts configured appropriately
 - [ ] Hard-fail vs soft-fail policy decided
 - [ ] Monitoring and alerting configured
 - [ ] CRL cache size limits enforced
-- [ ] HTTPS used for CRL/OCSP when possible
+- [ ] `Unknown` handled in the calling code
 - [ ] Fallback strategy documented
 - [ ] Regular testing with revoked certificates
 

@@ -157,6 +157,9 @@ pub mod fips_tls;
 /// FIPS-aware hashing helpers (aws-lc-rs FIPS module under `fips`, else `sha2`).
 pub(crate) mod fips_crypto;
 
+// ECDSA signatures of CSRs, certificates and CRLs.
+mod ecdsa_verify;
+
 #[cfg(feature = "dod-pki")]
 pub mod dod;
 

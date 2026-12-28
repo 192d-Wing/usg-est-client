@@ -46,8 +46,10 @@
 //!
 //! ## Supported Algorithms (FIPS 140-2 Approved)
 //!
-//! - **RSA**: PKCS#1 v1.5 and PSS with SHA-256/384/512
-//! - **ECDSA**: P-256 with SHA-256, P-384 with SHA-384
+//! - **RSA**: PKCS#1 v1.5 with SHA-256/384/512. The key must have at least 1024 bits,
+//!   or 2048 bits with the `fips` feature. RSA-PSS is not supported
+//! - **ECDSA**: P-256 and P-384 with SHA-256/384/512. With the `fips` feature only
+//!   P-256 with SHA-256 and P-384 with SHA-384
 //!
 //! # Example
 //!
@@ -269,23 +271,35 @@ pub struct ValidationResult {
 /// ## Trust Anchor Management (IA-2, IA-5)
 ///
 /// - Trust anchors are the foundation of certificate validation
-/// - Only certificates signed by (or chaining to) trust anchors are accepted
-/// - Trust anchor certificates are assumed valid (validity period, constraints)
+/// - Only certificates that chain to a trust anchor are accepted. The chain ends at
+///   a certificate that is identical to a configured anchor, not merely at one with
+///   the same name or key
+/// - An anchor need not be self-signed: a configured intermediate CA ends the chain
+/// - A certificate that is itself a configured anchor is valid as a chain of one: the
+///   configuration vouches for it, so its signature is not checked
+/// - The validity period and constraints of the anchor are checked like those of the
+///   other certificates in the chain
 /// - Applications must protect trust anchor store from unauthorized modification
 ///
 /// ## Chain Building (IA-2)
 ///
-/// - Builds certification paths from end-entity to trusted root
+/// - Builds certification paths from end-entity to trust anchor
 /// - Validates issuer/subject DN matching
+/// - Searches the anchors before the intermediates that the caller passes
+/// - Refuses a self-issued certificate (subject equals issuer) that is not an anchor
+/// - Tries one path only: if several certificates have the issuer's name, the first
+///   one counts, and there is no second attempt if its key does not match
 /// - Prevents infinite loops in malformed chains
 /// - Enforces maximum chain length to prevent DoS
 ///
 /// ## Signature Verification (SC-13, APSC-DV-000170)
 ///
 /// - Verifies all signatures using FIPS-approved algorithms:
-///   * RSA-PKCS#1 v1.5 with SHA-256/384/512 (2048+ bit keys)
-///   * ECDSA with SHA-256 (P-256) or SHA-384 (P-384)
-/// - Rejects weak/deprecated algorithms (MD5, SHA-1, RSA <2048)
+///   * RSA-PKCS#1 v1.5 with SHA-256/384/512 (keys of 1024 bits or more, with `fips`
+///     2048 bits or more)
+///   * ECDSA on P-256 or P-384 with SHA-256/384/512 (with `fips` only SHA-256 on
+///     P-256 and SHA-384 on P-384)
+/// - Rejects MD5 and SHA-1 signatures and RSA keys below the minimum above
 /// - Validates signature algorithm matches key type
 ///
 /// ## Validity Period Checks (IA-5)
@@ -384,11 +398,12 @@ impl CertificateValidator {
     ///
     /// 1. **Build Certification Path** (Section 6.1.1)
     ///    - Start from end-entity certificate
-    ///    - Build chain to trusted root anchor
+    ///    - Build chain to a configured trust anchor, compared as a whole certificate
+    ///    - Refuse self-issued certificates that are not a trust anchor
     ///    - Verify issuer/subject name matching
     ///
     /// 2. **Verify Signatures** (Section 6.1.3)
-    ///    - RSA-PKCS#1 v1.5, RSA-PSS (FIPS 186-4)
+    ///    - RSA-PKCS#1 v1.5 (FIPS 186-4)
     ///    - ECDSA P-256/P-384 (FIPS 186-4)
     ///    - Signature algorithm validation
     ///
@@ -421,7 +436,7 @@ impl CertificateValidator {
     ///
     /// A `ValidationResult` with:
     /// - `is_valid`: true if chain passes all validation checks
-    /// - `chain`: validated certificate chain (end-entity to root)
+    /// - `chain`: validated certificate chain (end-entity to trust anchor)
     /// - `errors`: validation failures (empty if valid)
     /// - `warnings`: non-fatal issues
     ///
@@ -586,30 +601,42 @@ impl CertificateValidator {
         })
     }
 
-    /// Build a certificate chain from end-entity to root.
+    /// Build a certificate chain from end-entity to a trust anchor.
+    ///
+    /// The chain ends only at a certificate that is identical to a configured anchor.
+    /// If `max_chain_length` is reached first, the chain is returned as it is and
+    /// [`Self::validate`] refuses it.
     fn build_chain(
         &self,
         end_entity: &Certificate,
         intermediates: &[Certificate],
     ) -> Result<Vec<Certificate>> {
         let mut chain = vec![end_entity.clone()];
-        let mut current = end_entity;
+        let mut current = end_entity.clone();
 
-        // Build chain up to root
         for _ in 0..self.config.max_chain_length {
-            if self.is_self_signed(current) {
-                // Reached root
+            if self.is_trusted_root(&current) {
                 break;
             }
 
-            // Find issuer in intermediates or trust anchors
+            // Only a configured anchor may end the path. A self-issued certificate can
+            // have an issuer with the same name and another key (key rollover, RFC 5280
+            // §6.1), but that search is not supported, so the path is refused here.
+            if self.is_self_signed(&current) {
+                return Err(EstError::operational(
+                    "Self-issued certificate is not a configured trust anchor",
+                ));
+            }
+
+            // RFC 5280 §6.1.1 (d): the anchor is an input of the caller, so the anchors
+            // come before the certificates that arrived with the end entity.
             let issuer = self
-                .find_issuer(current, intermediates)
-                .or_else(|| self.find_issuer_in_trust_anchors(current))
+                .find_issuer_in_trust_anchors(&current)
+                .or_else(|| self.find_issuer(&current, intermediates))
                 .ok_or_else(|| EstError::operational("Could not find certificate issuer"))?;
 
             chain.push(issuer.clone());
-            current = &chain[chain.len() - 1];
+            current = issuer;
         }
 
         Ok(chain)
@@ -641,13 +668,9 @@ impl CertificateValidator {
         subject == issuer
     }
 
-    /// Check if a certificate is a trusted root.
+    /// Check if a certificate is identical to a configured trust anchor.
     fn is_trusted_root(&self, cert: &Certificate) -> bool {
-        self.trust_anchors.iter().any(|anchor| {
-            // Compare by public key or serial number
-            anchor.tbs_certificate().subject_public_key_info()
-                == cert.tbs_certificate().subject_public_key_info()
-        })
+        self.trust_anchors.iter().any(|anchor| anchor == cert)
     }
 
     /// Check certificate validity period.
@@ -808,17 +831,19 @@ impl CertificateValidator {
     ///
     /// **RSA Signatures** (FIPS 186-4):
     /// - RSA-PKCS#1 v1.5 with SHA-256/384/512
-    /// - Minimum 2048-bit keys
+    /// - Keys of at least 1024 bits, or 2048 bits with `fips`
     ///
     /// **ECDSA Signatures** (FIPS 186-4):
-    /// - P-256 curve with SHA-256
-    /// - P-384 curve with SHA-384
-    /// - P-521 curve with SHA-512 (not yet implemented)
+    /// - P-256 and P-384 curves with the hash that the signature algorithm names:
+    ///   SHA-256, SHA-384 or SHA-512
+    /// - With `fips`: only P-256 with SHA-256 and P-384 with SHA-384
+    /// - P-521 is not supported and returns an error
     ///
     /// # Algorithm Security
     ///
     /// - SHA-256/384/512 prevent collision attacks (FIPS 180-4)
-    /// - RSA ≥2048 bits prevent factorization attacks
+    /// - RSA keys below 2048 bits are accepted without `fips` for old CAs only; they do
+    ///   not meet NIST SP 800-131A
     /// - ECDSA ≥256 bits provide equivalent 128-bit security
     /// - All algorithms validated by NIST CMVP
     fn verify_signature(&self, cert: &Certificate, issuer: &Certificate) -> Result<()> {
@@ -837,7 +862,8 @@ impl CertificateValidator {
             sig_alg_oid, pub_key_alg
         );
 
-        // Encode the TBSCertificate to get the data that was signed
+        // Encode the TBSCertificate to get the data that was signed. This equals the
+        // received bytes only if they were strict DER; otherwise the check fails.
         let tbs_bytes = cert.tbs_certificate().to_der().map_err(|e| {
             EstError::operational(format!("Failed to encode TBS certificate: {}", e))
         })?;
@@ -855,9 +881,9 @@ impl CertificateValidator {
         // RSA with SHA-256: 1.2.840.113549.1.1.11 (FIPS 186-4)
         // RSA with SHA-384: 1.2.840.113549.1.1.12 (FIPS 186-4)
         // RSA with SHA-512: 1.2.840.113549.1.1.13 (FIPS 186-4)
-        // ECDSA with SHA-256: 1.2.840.10045.4.3.2 (FIPS 186-4, P-256)
-        // ECDSA with SHA-384: 1.2.840.10045.4.3.3 (FIPS 186-4, P-384)
-        // ECDSA with SHA-512: 1.2.840.10045.4.3.4 (FIPS 186-4, P-521)
+        // ECDSA with SHA-256: 1.2.840.10045.4.3.2 (FIPS 186-4)
+        // ECDSA with SHA-384: 1.2.840.10045.4.3.3 (FIPS 186-4)
+        // ECDSA with SHA-512: 1.2.840.10045.4.3.4 (FIPS 186-4)
 
         const RSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
         const RSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
@@ -882,7 +908,12 @@ impl CertificateValidator {
                 #[cfg(feature = "fips")]
                 self.verify_signature_fips(*sig_alg_oid, issuer_spki, &tbs_bytes, signature)?;
                 #[cfg(not(feature = "fips"))]
-                self.verify_ecdsa_signature(&tbs_bytes, signature, *sig_alg_oid, issuer_spki)?;
+                crate::ecdsa_verify::verify_ecdsa(
+                    *sig_alg_oid,
+                    issuer_spki,
+                    &tbs_bytes,
+                    signature,
+                )?;
                 debug!("ECDSA signature verified successfully");
                 Ok(())
             }
@@ -1009,90 +1040,6 @@ impl CertificateValidator {
             _ => {
                 return Err(EstError::operational(format!(
                     "Unexpected RSA algorithm OID: {}",
-                    alg_oid
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Verify ECDSA signature.
-    #[cfg(not(feature = "fips"))]
-    fn verify_ecdsa_signature(
-        &self,
-        tbs_bytes: &[u8],
-        signature: &[u8],
-        alg_oid: ObjectIdentifier,
-        issuer_spki: &spki::SubjectPublicKeyInfoOwned,
-    ) -> Result<()> {
-        use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
-        use p384::ecdsa::{Signature as P384Signature, VerifyingKey as P384VerifyingKey};
-        use sha2::{Digest, Sha256, Sha384};
-        use signature::Verifier;
-
-        const ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
-        const ECDSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
-        const ECDSA_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.4");
-
-        // Parse the EC public key
-        let public_key_bytes = issuer_spki
-            .subject_public_key
-            .as_bytes()
-            .ok_or_else(|| EstError::operational("Public key has unused bits"))?;
-
-        match alg_oid {
-            ECDSA_SHA256 => {
-                // P-256 curve
-                let verifying_key =
-                    P256VerifyingKey::from_sec1_bytes(public_key_bytes).map_err(|e| {
-                        EstError::operational(format!("Failed to parse P-256 public key: {}", e))
-                    })?;
-
-                let sig = P256Signature::from_der(signature).map_err(|e| {
-                    EstError::operational(format!("Invalid ECDSA signature: {}", e))
-                })?;
-
-                // Hash the TBS data
-                let hash = Sha256::digest(tbs_bytes);
-
-                verifying_key.verify(&hash, &sig).map_err(|e| {
-                    EstError::operational(format!(
-                        "ECDSA-SHA256 signature verification failed: {}",
-                        e
-                    ))
-                })?;
-            }
-            ECDSA_SHA384 => {
-                // P-384 curve
-                let verifying_key =
-                    P384VerifyingKey::from_sec1_bytes(public_key_bytes).map_err(|e| {
-                        EstError::operational(format!("Failed to parse P-384 public key: {}", e))
-                    })?;
-
-                let sig = P384Signature::from_der(signature).map_err(|e| {
-                    EstError::operational(format!("Invalid ECDSA signature: {}", e))
-                })?;
-
-                // Hash the TBS data
-                let hash = Sha384::digest(tbs_bytes);
-
-                verifying_key.verify(&hash, &sig).map_err(|e| {
-                    EstError::operational(format!(
-                        "ECDSA-SHA384 signature verification failed: {}",
-                        e
-                    ))
-                })?;
-            }
-            ECDSA_SHA512 => {
-                // P-521 would require p521 crate, not yet supported
-                return Err(EstError::operational(
-                    "ECDSA with SHA-512 (P-521) not yet supported",
-                ));
-            }
-            _ => {
-                return Err(EstError::operational(format!(
-                    "Unexpected ECDSA algorithm OID: {}",
                     alg_oid
                 )));
             }
@@ -2015,6 +1962,25 @@ mod tests {
         load_cert_from_pem(include_bytes!("../tests/fixtures/certs/testrfc7030-ca.pem"))
     }
 
+    // --- RSA key size ---
+
+    /// Both certificates carry a valid self-signature, so only the key size
+    /// decides. The FIPS module refuses everything under 2048 bits.
+    #[test]
+    fn test_verify_signature_refuses_small_rsa_key() {
+        let validator = CertificateValidator::new(vec![]);
+        let verify = |pem: &[u8]| {
+            let cert = load_cert_from_pem(pem);
+            validator.verify_signature(&cert, &cert)
+        };
+
+        let rsa1016 = verify(include_bytes!("../tests/fixtures/certs/ca-rsa1016.pem"));
+        assert!(rsa1016.is_err());
+
+        let rsa1024 = verify(include_bytes!("../tests/fixtures/certs/ca-rsa1024.pem"));
+        assert_eq!(rsa1024.is_ok(), cfg!(not(feature = "fips")));
+    }
+
     // --- CertificateValidator construction ---
 
     #[test]
@@ -2164,9 +2130,8 @@ mod tests {
         };
         let validator = CertificateValidator::with_config(vec![ca.clone()], config);
         let result = validator.validate(&client, &[ca]).unwrap();
-        // Chain builds; signature may or may not verify depending on algo support,
-        // but chain should be non-empty
-        assert!(!result.chain.is_empty());
+        assert!(result.is_valid, "errors: {:?}", result.errors);
+        assert_eq!(result.chain.len(), 2);
     }
 
     #[test]
@@ -2181,7 +2146,182 @@ mod tests {
         };
         let validator = CertificateValidator::with_config(vec![ca.clone()], config);
         let result = validator.validate(&server, &[ca]).unwrap();
-        assert!(!result.chain.is_empty());
+        assert!(result.is_valid, "errors: {:?}", result.errors);
+        assert_eq!(result.chain.len(), 2);
+    }
+
+    // --- ECDSA signatures ---
+
+    /// CA, another CA with the same name but its own key, and one leaf for each
+    /// hash (SHA-256, SHA-384, SHA-512). All were made and checked with OpenSSL.
+    type EcdsaFixture = (&'static [u8], &'static [u8], [&'static [u8]; 3]);
+
+    const ECDSA_P256: EcdsaFixture = (
+        include_bytes!("../tests/fixtures/ecdsa/ca-p256.pem"),
+        include_bytes!("../tests/fixtures/ecdsa/other-ca-p256.pem"),
+        [
+            include_bytes!("../tests/fixtures/ecdsa/leaf-p256-sha256.pem"),
+            include_bytes!("../tests/fixtures/ecdsa/leaf-p256-sha384.pem"),
+            include_bytes!("../tests/fixtures/ecdsa/leaf-p256-sha512.pem"),
+        ],
+    );
+    const ECDSA_P384: EcdsaFixture = (
+        include_bytes!("../tests/fixtures/ecdsa/ca-p384.pem"),
+        include_bytes!("../tests/fixtures/ecdsa/other-ca-p384.pem"),
+        [
+            include_bytes!("../tests/fixtures/ecdsa/leaf-p384-sha256.pem"),
+            include_bytes!("../tests/fixtures/ecdsa/leaf-p384-sha384.pem"),
+            include_bytes!("../tests/fixtures/ecdsa/leaf-p384-sha512.pem"),
+        ],
+    );
+
+    /// Validate `leaf` against one trusted CA, with the default checks.
+    fn validate_against(ca: &[u8], leaf: &Certificate) -> ValidationResult {
+        CertificateValidator::new(vec![load_cert_from_pem(ca)])
+            .validate(leaf, &[])
+            .unwrap()
+    }
+
+    #[test]
+    fn test_validate_ecdsa_every_curve_and_hash() {
+        // The position of the one hash that `verify_signature_fips` maps for the curve.
+        // The limit is in our mapping: the module itself offers all six pairs.
+        for ((ca, _, leaves), fips_hash) in [(ECDSA_P256, 0), (ECDSA_P384, 1)] {
+            for (hash, leaf) in leaves.into_iter().enumerate() {
+                let result = validate_against(ca, &load_cert_from_pem(leaf));
+                let supported = cfg!(not(feature = "fips")) || hash == fips_hash;
+                assert_eq!(result.is_valid, supported, "errors: {:?}", result.errors);
+            }
+        }
+    }
+
+    #[test]
+    fn test_validate_ecdsa_refuses_tampering_and_wrong_key() {
+        for (ca, other_ca, leaves) in [ECDSA_P256, ECDSA_P384] {
+            for leaf in leaves {
+                let (_, der) = der::pem::decode_vec(leaf).unwrap();
+                let refused = |ca: &[u8], der: &[u8]| {
+                    let leaf = <Certificate as der::Decode>::from_der(der).unwrap();
+                    let result = validate_against(ca, &leaf);
+                    assert!(!result.is_valid);
+                    assert_eq!(result.errors.len(), 1, "errors: {:?}", result.errors);
+                    assert!(result.errors[0].contains("Signature verification failed"));
+                };
+
+                // The signature is the last field of the certificate.
+                let mut bad_signature = der.clone();
+                *bad_signature.last_mut().unwrap() ^= 0x01;
+                refused(ca, &bad_signature);
+
+                let mut bad_subject = der.clone();
+                let at = der
+                    .windows(16)
+                    .position(|w| w == b"leaf.example.com")
+                    .unwrap();
+                bad_subject[at] = b'L';
+                refused(ca, &bad_subject);
+
+                refused(other_ca, &der);
+            }
+        }
+    }
+
+    #[test]
+    fn test_validate_ecdsa_refuses_p521() {
+        let leaf = load_cert_from_pem(include_bytes!(
+            "../tests/fixtures/ecdsa/leaf-p521-sha512.pem"
+        ));
+        let result = validate_against(include_bytes!("../tests/fixtures/ecdsa/ca-p521.pem"), &leaf);
+        assert!(!result.is_valid);
+        assert!(
+            result.errors[0].contains("Unsupported"),
+            "errors: {:?}",
+            result.errors
+        );
+    }
+
+    // --- Trust anchors. See tests/fixtures/path: made with OpenSSL, valid from 2026
+    // to 2126, except `ca-expired` (2020). ---
+
+    fn path_cert(kind: &str, name: &str) -> Certificate {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let path = format!("{root}/tests/fixtures/path/{kind}/{name}.pem");
+        load_cert_from_pem(&std::fs::read(path).unwrap())
+    }
+
+    /// Validate with the default checks. All arguments are fixture names.
+    fn validate_path(
+        kind: &str,
+        anchor: &str,
+        intermediates: &[&str],
+        end_entity: &str,
+    ) -> ValidationResult {
+        let intermediates: Vec<_> = intermediates.iter().map(|n| path_cert(kind, n)).collect();
+        CertificateValidator::new(vec![path_cert(kind, anchor)])
+            .validate(&path_cert(kind, end_entity), &intermediates)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_validate_genuine_paths() {
+        for kind in ["rsa", "p256"] {
+            for (anchor, intermediates, end_entity, length) in [
+                ("ca", &[][..], "leaf-listed", 2),
+                ("ca", &["ca"][..], "leaf-listed", 2),
+                ("ca", &["sub-ca"][..], "leaf-below-sub", 3),
+                ("ca", &["sub-ca", "ca"][..], "leaf-below-sub", 3),
+                // An intermediate CA as anchor ends the chain.
+                ("sub-ca", &["ca"][..], "leaf-below-sub", 2),
+                // A configured anchor is a chain of one.
+                ("ca", &[][..], "ca", 1),
+                ("leaf-listed", &[][..], "leaf-listed", 1),
+            ] {
+                let result = validate_path(kind, anchor, intermediates, end_entity);
+                assert!(result.is_valid, "{kind} {end_entity}: {:?}", result.errors);
+                assert_eq!(result.chain.len(), length);
+                assert_eq!(result.chain.last(), Some(&path_cert(kind, anchor)));
+            }
+        }
+    }
+
+    #[test]
+    fn test_validate_self_issued_certificate_must_be_the_anchor() {
+        for kind in ["rsa", "p256"] {
+            // All three have the key of the anchor, the last two its name as well.
+            for end_entity in [
+                "self-issued-anchor-key",
+                "ca-copy-bad-signature",
+                "ca-expired",
+            ] {
+                let result = validate_path(kind, "ca", &[], end_entity);
+                assert!(!result.is_valid);
+                assert!(
+                    result.errors[0].contains("not a configured trust anchor"),
+                    "{kind} {end_entity}: {:?}",
+                    result.errors
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_validate_uses_the_anchor_and_not_a_copy() {
+        for kind in ["rsa", "p256"] {
+            let copy = &["ca-copy-bad-signature"];
+
+            let result = validate_path(kind, "ca", copy, "leaf-listed");
+            assert!(result.is_valid, "errors: {:?}", result.errors);
+            assert_eq!(result.chain[1], path_cert(kind, "ca"));
+
+            // The validity period of the configured anchor counts.
+            let result = validate_path(kind, "ca-expired", copy, "leaf-listed");
+            assert!(!result.is_valid);
+            assert_eq!(result.chain[1], path_cert(kind, "ca-expired"));
+
+            // An anchor with another name does not make the copy an anchor.
+            let result = validate_path(kind, "ca-other-name", copy, "leaf-listed");
+            assert!(!result.is_valid);
+        }
     }
 
     #[test]
@@ -2198,7 +2338,7 @@ mod tests {
         };
         let validator = CertificateValidator::with_config(vec![rfc_ca], config);
         let result = validator.validate(&client, &[ca]);
-        // Should either fail to build chain or report untrusted root
+        // Fails to build a chain, because the self-issued CA is not an anchor
         match result {
             Ok(vr) => {
                 assert!(

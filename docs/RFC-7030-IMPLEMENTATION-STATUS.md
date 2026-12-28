@@ -56,8 +56,7 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 - ✅ **NEW (2026-01-15):** Complete proof-of-possession validation
 - Supported algorithms:
   - RSA with SHA-256/384/512
-  - ECDSA with SHA-256 (P-256)
-  - ECDSA with SHA-384 (P-384)
+  - ECDSA on P-256 or P-384 with SHA-256/384/512
 - RSA keys under 1024 bits are refused
 - Public key extraction from CSRs
 - Tampering detection
@@ -282,6 +281,10 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 
 **Capabilities:**
 - RFC 5280 certificate chain validation
+- Signature verification: RSA PKCS#1 v1.5 and ECDSA on P-256 or P-384, with
+  SHA-256/384/512 (fewer combinations with `fips`, see
+  [fips-compliance.md](fips-compliance.md#what-runs-in-the-module))
+- A chain ends only at a certificate that is identical to a configured trust anchor
 - Validity period checking
 - Key usage verification
 - Extended key usage validation
@@ -291,16 +294,23 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 
 ---
 
-### ✅ Revocation Checking
+### 🟡 Revocation Checking
 
-**Status:** ✅ **COMPLETE**
-**Implementation:** [src/revocation/](../src/revocation/)
+**Status:** CRL implemented with the limits below, OCSP not complete
+**Implementation:** [src/revocation.rs](../src/revocation.rs)
 
 **Capabilities:**
-- CRL (Certificate Revocation List) support
-- OCSP (Online Certificate Status Protocol)
-- Cached revocation data
-- Configurable check interval
+- CRLs that the issuer of the certificate signed itself, RSA or ECDSA. Signature, issuer
+  name, `cRLSign`, `thisUpdate`, `nextUpdate` and critical extensions are checked before
+  each use, from the network and from the cache
+- Partitioned CRLs (with an issuing distribution point) can revoke a certificate, but
+  never confirm that it is valid (RFC 5280 Section 5.2.5)
+- CRL cache with a configurable duration and number of entries
+
+**Limits:**
+- Delta CRLs, indirect CRLs, CRLs without `nextUpdate` and CRLs over 64 MiB are refused
+- OCSP is not complete: a check ends as `Unknown`. Use CRLs
+- See the [revocation guide](docs/revocation-guide.md#crl-limits)
 
 **Feature:** `revocation`
 

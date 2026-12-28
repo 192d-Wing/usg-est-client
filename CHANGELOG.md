@@ -8,11 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 Dependency update with breaking changes: the next release is 3.0.0. Read the
-**BREAKING** entries before upgrading, above all if you use the `fips` feature or
-depend on the type of the generated CSR key.
+**BREAKING** entries before upgrading, above all if you use the `validation`,
+`revocation` or `fips` feature or depend on the type of the generated CSR key.
 
 ### Security
 
+- `CertificateValidator` (feature `validation`) could accept a certificate that
+  does not chain to a configured trust anchor. A chain now ends only at a
+  certificate that is identical to a configured anchor. This also applies to the
+  check of issued certificates in `EstClient`, if it is configured. All releases
+  from 1.0.0 to 2.2.0 are affected.
+- `RevocationChecker` (feature `revocation`) could report `Valid` from a CRL that
+  was out of date, came from another issuer or did not cover the certificate. The
+  issuer, its right to sign CRLs, the validity dates and the critical extensions
+  are now checked before a CRL is used, from the network or from the cache. A
+  cached CRL answers only for the issuer key that verified it. All releases from
+  1.0.0 to 2.2.0 are affected.
+- A malformed CRL or OCSP response could panic the calling task, and the size of
+  the response was not limited while it was read. Such responses are now errors,
+  with a limit of 64 MiB for a CRL and 100 KiB for an OCSP response. All releases
+  from 1.0.0 to 2.2.0 are affected.
 - Dependencies updated for published advisories. The minimum version in
   `Cargo.toml` is raised for the direct dependencies in this list, so users of the
   crate get them too. For the others, run `cargo update` in your
@@ -57,8 +72,37 @@ depend on the type of the generated CSR key.
   an error instead of panicking when rustls cannot choose a provider.
 - **BREAKING:** `EstError::Base64` holds `base64::DecodeError` from `base64` 0.23
   (was 0.22). Code that names this type needs `base64` 0.23.
+- **BREAKING:** Certificate chains in `CertificateValidator` end only at a
+  configured trust anchor, compared as a whole certificate. Anchors are searched
+  before the intermediates that you pass in. Some chains that were accepted are now
+  refused:
+  - A root that was re-issued with the same key does not match the old root if the
+    chain contains the new one. Configure the certificate that your chains contain.
+  - A sub-CA that was given a new key under the same name is refused while the old
+    sub-CA certificate is a configured anchor. Replace the old anchor or add the
+    new certificate before it.
+
+  A configured anchor need not be self-signed: an intermediate CA that is
+  configured as an anchor ends the chain.
+- **BREAKING:** `RevocationChecker` refuses CRLs that it used before: CRLs without
+  `nextUpdate`, expired or not yet valid, larger than 64 MiB, delta and indirect
+  CRLs, CRLs with another critical extension, and CRLs whose issuer name is not
+  encoded exactly like the issuer name in the certificate. A partitioned CRL (with
+  an issuing distribution point) still reports a listed certificate as `Revoked`,
+  but one that it does not list is no longer `Valid`. An entry with the reason
+  `removeFromCRL`, which is allowed in delta CRLs only, no longer counts as
+  `Revoked`. In all these cases the next distribution point is tried, and the
+  CRL check gives `Unknown` if none has an answer. The dates are compared with the
+  local clock without tolerance.
+
+  **`Unknown` is an error only if `RevocationConfig::fail_on_unknown` is set, and
+  it is off by default.** Set it if a certificate without a clear answer must not
+  pass. If your CA publishes only partitioned CRLs, that refuses every certificate
+  that is not listed.
 - **BREAKING:** RSA keys under 1024 bits are refused in certificates, CRLs and
-  CSRs.
+  CSRs. With `fips`, CRL signatures are verified in the AWS-LC module, which
+  refuses CRLs signed with RSA keys under 2048 bits, as it already did for
+  certificates.
 - **BREAKING:** The `fips` feature moves from the AWS-LC FIPS v3 module to v4, with
   the exact pins `aws-lc-rs =1.20.0` and `aws-lc-fips-sys =0.14.6`. A project that
   pins another version of either crate cannot use `fips` with this release. The
@@ -68,11 +112,13 @@ depend on the type of the generated CSR key.
   certificates name 4.0.0.** That they cover later 4.x releases is a statement by
   AWS, not by NIST: confirm it with the contact for your ATO. See
   `docs/fips-compliance.md`.
+- With `fips`, the ECDSA signatures of CSRs are also verified in the AWS-LC module.
 - Other dependency updates: `windows` 0.62 → 0.101, `dirs` 6 → 7, `opentelemetry`,
   `opentelemetry_sdk` and `opentelemetry-prometheus` 0.32 → 0.33, `x509-cert`
   0.3.0-rc.4 → 0.3.2, `cms` 0.3.0-pre.2 → 0.3.0-rc.2, `p256` and `p384` 0.14.0-rc.12 →
   0.14.0, and compatible updates in `Cargo.lock`. The MSRV stays at 1.92.
-- CI: all GitHub Actions updated, each pinned to the commit of its release.
+- CI: all GitHub Actions updated, each pinned to the commit of its release. The
+  FIPS job also tests `revocation`.
 - Release: `cosign` moves from version 2 to 3. The release keeps publishing `.sig`
   and `.pem` files, so the verification steps in the README stay the same.
 
@@ -85,7 +131,15 @@ depend on the type of the generated CSR key.
 
 - `simple_enroll_v2` and `simple_reenroll_v2` refused every CSR signed with RSA,
   because `verify_csr_signature` did not recognise valid RSA signatures.
+- `verify_csr_signature` accepts ECDSA P-256 and P-384 with SHA-256, SHA-384 or
+  SHA-512. Before, each curve worked with one hash only.
+- Without `fips`, `CertificateValidator` refused every certificate chain with ECDSA
+  signatures, and `RevocationChecker` could not use CRLs with ECDSA signatures.
+  P-256 and P-384 now work with SHA-256, SHA-384 and SHA-512. With `fips`,
+  certificates stay limited to P-256 with SHA-256 and P-384 with SHA-384.
 - `SoftwareKeyProvider` returns an error instead of panicking if RSA signing fails.
+- The documentation of `CertificateValidator` no longer claims support for RSA-PSS
+  and states the real minimum size of RSA keys.
 
 ## [2.2.0] - 2026-07-27
 
