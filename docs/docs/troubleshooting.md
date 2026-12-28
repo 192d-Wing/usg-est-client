@@ -450,6 +450,9 @@ Error: Failed to generate CSR
    algorithm = "ecdsa-p256"
    ```
 
+   Only the Windows service uses `algorithm`. `est-enroll` ignores it and makes ECDSA
+   P-384 keys. If the CA refuses them, allow P-384 in the CA profile.
+
 2. **Verify subject fields:**
 
    ```toml

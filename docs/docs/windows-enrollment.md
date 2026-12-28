@@ -219,6 +219,7 @@ include_ip = true  # Auto-detect local IPs
 
 [certificate.key]
 # Key algorithm: "ecdsa-p256", "ecdsa-p384", "rsa-2048", "rsa-3072", "rsa-4096"
+# Used by the Windows service only: est-enroll ignores it and makes ECDSA P-384 keys.
 algorithm = "ecdsa-p256"
 
 # Key provider: "software", "cng", "tpm", "pkcs11"
@@ -240,11 +241,14 @@ extended_key_usage = ["client_auth", "server_auth"]
 
 **Key Algorithms:**
 
-- **`ecdsa-p256`**: ECDSA with P-256 curve (recommended, fast, small keys)
+- **`ecdsa-p256`**: ECDSA with P-256 curve (default of this setting, fast, small keys)
 - **`ecdsa-p384`**: ECDSA with P-384 curve (higher security)
 - **`rsa-2048`**: RSA 2048-bit (legacy compatibility)
 - **`rsa-3072`**: RSA 3072-bit (balanced)
 - **`rsa-4096`**: RSA 4096-bit (maximum security, slower)
+
+Only the Windows service uses this setting. `est-enroll` ignores it and makes ECDSA P-384
+keys, so a CA that allows only P-256 refuses its requests.
 
 **Key Providers:**
 

@@ -84,6 +84,9 @@ let (csr_der, key_pair) = CsrBuilder::new()
 // Save the key_pair securely - you'll need it later!
 ```
 
+`build()` makes a new ECDSA P-384 key and signs with SHA-384. If your CA needs another key
+type, pass your own key pair with `with_key_pair()`.
+
 ### 4. Enroll for a Certificate
 
 ```rust

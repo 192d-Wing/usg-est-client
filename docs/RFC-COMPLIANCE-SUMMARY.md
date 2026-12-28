@@ -18,10 +18,9 @@
 
 The usg-est-client implementation is **fully RFC 7030 compliant** for all mandatory requirements. The implementation demonstrates excellent adherence to the specification with proper TLS configuration, correct content-type handling, and complete support for all required EST operations.
 
-Three optional features have framework implementations in place but require completion:
+Two optional features have framework implementations in place but require completion:
 1. TLS channel binding (framework present)
 2. Full CMC support (API complete, implementation pending)
-3. CSR signature verification (placeholder code)
 
 **Recommendation:** The implementation is production-ready for standard EST operations. The optional features can be completed following the provided roadmap if needed for specific use cases.
 
@@ -31,7 +30,7 @@ Three optional features have framework implementations in place but require comp
 
 | Requirement | RFC Section | Status | Location |
 |-------------|-------------|--------|----------|
-| TLS 1.2+ required | 3.3.1 | ✅ | [src/tls.rs:85](../src/tls.rs#L85) |
+| TLS 1.1 or later (the client offers TLS 1.3 only) | 3.3.1 | ✅ | [src/tls.rs](../src/tls.rs) |
 | Base64 Content-Transfer-Encoding | 4 | ✅ | [src/types/pkcs7.rs](../src/types/pkcs7.rs) |
 | `application/pkcs10` Content-Type | 4.2 | ✅ | [src/types/mod.rs:119](../src/types/mod.rs#L119) |
 | `application/pkcs7-mime` responses | 4.1, 4.2 | ✅ | [src/types/mod.rs:122](../src/types/mod.rs#L122) |
@@ -62,7 +61,7 @@ Three optional features have framework implementations in place but require comp
    - Excellent security practices
 
 2. **Security Features**
-   - TLS 1.2 minimum enforced
+   - TLS 1.3 only in `EstClient` and `build_rustls_config()`
    - Certificate validation with webpki-roots
    - Private key zeroization
    - Error message sanitization
@@ -88,11 +87,10 @@ Three optional features have framework implementations in place but require comp
    - Impact: Prevents MITM during initial enrollment
    - Effort: 2 weeks
 
-2. **CSR Signature Verification** (Medium Priority)
-   - Framework: `verify_csr_signature()` placeholder exists
-   - Needs: Full PKCS#10 parsing and verification
-   - Impact: Validates proof-of-possession
-   - Effort: 2 weeks
+2. **CSR Signature Verification** (Implemented)
+   - `verify_csr_signature()`: RSA PKCS#1 v1.5 with SHA-256/384/512, ECDSA P-256 with SHA-256 and P-384 with SHA-384
+   - Always used by `simple_enroll_v2` and `simple_reenroll_v2`, not by the first versions
+   - The configuration field `verify_csr_signatures` has no effect at present
 
 3. **Full CMC** (Low Priority)
    - Framework: Complete API and types
@@ -106,7 +104,7 @@ Three optional features have framework implementations in place but require comp
 
 | Requirement | Implementation | Compliant |
 |-------------|----------------|-----------|
-| HTTPS required | TLS 1.2+ enforced | ✅ |
+| HTTPS required | TLS 1.3 only | ✅ |
 | Client authentication | TLS cert + HTTP Basic | ✅ |
 | URI structure | `/.well-known/est/` | ✅ |
 | CA labels | Optional segment supported | ✅ |
@@ -128,7 +126,7 @@ Three optional features have framework implementations in place but require comp
 ### Implemented Security Measures
 
 1. **Transport Security**
-   - Minimum TLS 1.2
+   - TLS 1.3 only in `EstClient` and `build_rustls_config()`
    - Certificate validation
    - Client certificate authentication
    - Secure credential storage (zeroize)

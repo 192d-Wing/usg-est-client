@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Dependency update with breaking changes: the next release is 3.0.0. Read the
+**BREAKING** entries before upgrading, above all if you use the `fips` feature or
+depend on the type of the generated CSR key.
+
+### Security
+
+- Dependencies updated for published advisories. The minimum version in
+  `Cargo.toml` is raised for the direct dependencies in this list, so users of the
+  crate get them too. For the others, run `cargo update` in your
+  project.
+
+  | Crate | From | To | Advisories |
+  |-------|------|----|------------|
+  | `rustls` | 0.23.42 | 0.23.49 | RUSTSEC-2026-0285, -0346, -0348, -0349 |
+  | `webpki-roots` | 1.0.8 | 1.0.12 | RUSTSEC-2026-0381 |
+  | `rsa` | 0.10.0-rc.18 | 0.10.0 | RUSTSEC-2023-0071 |
+  | `serde_json` | 1.0.150 | 1.0.157 | RUSTSEC-2026-0649, -0650, -0659 |
+  | `url` | 2.5.8 | 2.5.9 | RUSTSEC-2026-0592 |
+  | `cryptoki` | 0.12.0 | 0.12.1 | RUSTSEC-2026-0286 |
+  | `rustls-webpki` (transitive) | 0.103.13 | 0.103.17 | RUSTSEC-2026-0382 |
+  | `webpki-root-certs` (transitive) | 1.0.7 | 1.0.12 | RUSTSEC-2026-0383 |
+  | `h2` (transitive) | 0.4.14 | 0.4.21 | RUSTSEC-2026-0258 |
+  | `crypto-bigint` (transitive) | 0.7.5 | 0.7.12 | RUSTSEC-2026-0387 |
+  | `ctutils` (transitive) | 0.4.2 | 0.4.9 | RUSTSEC-2026-0385 |
+  | `quinn-proto` (lockfile only, not built) | 0.11.15 | 0.11.19 | RUSTSEC-2026-0338 to -0342, -0523, -0524 |
+  | `quinn-udp` (lockfile only, not built) | 0.5.14 | 0.5.16 | RUSTSEC-2026-0538 |
+  | `rustix` (transitive) | 1.1.4 | 1.1.7 | RUSTSEC-2026-0486 (unsound) |
+  | `tokio` | 1.52.3 | 1.55.1 | RUSTSEC-2026-0386 (unsound) |
+
+- Replaced the unmaintained `chrono` (RUSTSEC-2026-0543) with `time` in the `siem`
+  feature. The timestamps in syslog and LEEF messages keep their format.
+- `deny.toml` and CI no longer ignore any advisory. RUSTSEC-2023-0071 is fixed in
+  `rsa` 0.10.0, and the crate named in RUSTSEC-2024-0436 is no longer in the
+  dependency tree.
+
+### Changed
+
+- **BREAKING:** `CsrBuilder` and the helper functions built on it make ECDSA P-384
+  keys and sign with SHA-384 by default. Until now they made P-256 keys. This also
+  applies to `RenewalScheduler`, which has no setting for the key type, and to
+  `est-enroll`. The `algorithm` setting in the configuration file is used by the
+  Windows service only; `est-enroll` does not follow it, not even `ecdsa-p256`.
+  **Check that your CA accepts P-384 before you upgrade**, or renewals will be
+  refused. In your own code, pass a P-256 key with `CsrBuilder::with_key_pair`.
+- **BREAKING:** `build_rustls_config` offers TLS 1.3 only, as `EstClient` already
+  did. A server that supports nothing newer than TLS 1.2 is refused. The function
+  no longer installs a process-wide crypto provider as a side effect, and returns
+  an error instead of panicking when rustls cannot choose a provider.
+- **BREAKING:** `EstError::Base64` holds `base64::DecodeError` from `base64` 0.23
+  (was 0.22). Code that names this type needs `base64` 0.23.
+- **BREAKING:** RSA keys under 1024 bits are refused in certificates, CRLs and
+  CSRs.
+- **BREAKING:** The `fips` feature moves from the AWS-LC FIPS v3 module to v4, with
+  the exact pins `aws-lc-rs =1.20.0` and `aws-lc-fips-sys =0.14.6`. A project that
+  pins another version of either crate cannot use `fips` with this release. The
+  patched `rustls` versions need `aws-lc-rs` 1.18 or newer, so staying on v3 is not
+  possible. The CMVP certificates are #5596 (static) and #5595 (dynamic). **The
+  linked module reports version 4.3.0, while the Security Policies of both
+  certificates name 4.0.0.** That they cover later 4.x releases is a statement by
+  AWS, not by NIST: confirm it with the contact for your ATO. See
+  `docs/fips-compliance.md`.
+- Other dependency updates: `windows` 0.62 → 0.101, `dirs` 6 → 7, `opentelemetry`,
+  `opentelemetry_sdk` and `opentelemetry-prometheus` 0.32 → 0.33, `x509-cert`
+  0.3.0-rc.4 → 0.3.2, `cms` 0.3.0-pre.2 → 0.3.0-rc.2, `p256` and `p384` 0.14.0-rc.12 →
+  0.14.0, and compatible updates in `Cargo.lock`. The MSRV stays at 1.92.
+- CI: all GitHub Actions updated, each pinned to the commit of its release.
+- Release: `cosign` moves from version 2 to 3. The release keeps publishing `.sig`
+  and `.pem` files, so the verification steps in the README stay the same.
+
+### Removed
+
+- **BREAKING:** The implicit cargo feature `chrono`, which came from the optional
+  dependency. Use `siem`.
+
+### Fixed
+
+- `simple_enroll_v2` and `simple_reenroll_v2` refused every CSR signed with RSA,
+  because `verify_csr_signature` did not recognise valid RSA signatures.
+- `SoftwareKeyProvider` returns an error instead of panicking if RSA signing fails.
+
 ## [2.2.0] - 2026-07-27
 
 Controller integration release.

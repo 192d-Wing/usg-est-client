@@ -90,16 +90,16 @@ This document provides a comprehensive mapping of source code implementations to
 #### AC-17: Remote Access
 **Implementation Status**: ✅ Satisfied
 **Source Code Locations**:
-- `src/tls.rs:build_rustls_config()` - TLS 1.2+ enforcement
+- `src/tls.rs:build_rustls_config()` - TLS 1.3 only
 - `src/windows/security.rs:TlsSecurityConfig` - TLS security policies
 
 **Implementation Details**:
-- All remote access via TLS 1.2 or higher
+- EST connections of `EstClient` offer TLS 1.3 only
 - Strong cipher suites enforced
 - Certificate validation required
 
 **Testing**:
-- TLS version enforcement tests
+- `src/tls.rs`: `build_rustls_config_offers_only_tls13` (the ClientHello offers TLS 1.3 and nothing older)
 - Cipher suite validation tests
 
 ---
@@ -276,18 +276,17 @@ ConfigurationChanged, PolicyViolation
 - `src/windows/security.rs:TlsSecurityConfig` - TLS security policies
 
 **Implementation Details**:
-- **Minimum TLS Version**: 1.2 (RFC 7030 Section 3.3.1 compliance)
-- **Cipher Suites**: Strong ciphers only (ECDHE-ECDSA, ECDHE-RSA)
+- **TLS Version**: 1.3 only, in `EstClient` and `build_rustls_config()` (RFC 7030 Section 3.3.1 requires 1.1 or later)
+- **Cipher Suites**: The TLS 1.3 suites of the rustls crypto provider
 - **Hostname Verification**: Enabled by default
 - **Certificate Validation**: Full chain validation with revocation checking (OCSP/CRL)
 - **testssl.sh Rating**: A+
 
 **TLS Configuration**:
 ```rust
-// TLS 1.2 minimum, TLS 1.3 preferred
-config.versions = &[TlsVersion::TLS12, TlsVersion::TLS13];
-config.enable_sni = true;
-config.dangerous_accept_invalid_hostnames(false);
+// src/tls.rs - TLS 1.3 only
+ClientConfig::builder_with_provider(crypto_provider())
+    .with_protocol_versions(&[&rustls::version::TLS13])
 ```
 
 **STIG References**: APSC-DV-000170 (Cryptographic Protection), APSC-DV-003235 (Certificate Validation)
@@ -634,7 +633,7 @@ if let Some(identity) = &config.client_identity {
 
 **Implementation**:
 - **Source Code**: `src/fips/algorithms.rs`, `src/logging/encryption.rs`, `src/tls.rs`
-- **FIPS Mode**: OpenSSL 3.0 with FIPS module (CMVP #4282, #4616)
+- **FIPS Mode**: On Linux with the `fips` feature, the AWS-LC FIPS v4 module (CMVP #5596 static, #5595 dynamic). The linked version is 4.3.0 and the Security Policies name 4.0.0; what runs in the module and what does not is in [fips-compliance.md](../fips-compliance.md). On Windows, CNG under the system FIPS policy
 - **Algorithms**: See SC-13 control for complete list
 - **Validation**: Runtime algorithm validation with FIPS policy enforcement
 
@@ -1008,8 +1007,8 @@ pub struct KeyProtection {
 - `parse_private_key()` - Private key parsing (PKCS#8, PKCS#1, SEC1)
 
 **Security Features**:
-- TLS 1.2+ enforcement (RFC 7030 Section 3.3.1)
-- Strong cipher suites (ECDHE-ECDSA, ECDHE-RSA)
+- TLS 1.3 only in `EstClient` and `build_rustls_config()`
+- The TLS 1.3 cipher suites of the rustls crypto provider
 - Hostname verification
 - Certificate validation
 - Channel binding support

@@ -236,7 +236,7 @@ pub fn extract_public_key(csr_der: &[u8]) -> Result<Vec<u8>> {
 
 ```rust
 use signature::Verifier;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use rsa::pkcs1v15::VerifyingKey;
 use p256::ecdsa::VerifyingKey as P256VerifyingKey;
 
@@ -281,28 +281,23 @@ fn verify_rsa_signature(
     signature: &[u8],
     hash: RsaSignatureHash,
 ) -> Result<bool> {
-    use sha2::{Sha256, Digest};
+    use sha2::Sha256;
 
     // Parse RSA public key
-    let public_key = RsaPublicKey::try_from(spki)
+    let public_key = PublicKey::try_from(spki)
         .map_err(|e| EstError::csr(format!("Invalid RSA public key: {}", e)))?;
 
     // Create verifying key
     let verifying_key: VerifyingKey<Sha256> = VerifyingKey::new(public_key);
 
-    // Hash the data
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-
-    // Verify signature
+    // Verify signature. `verify` hashes `data` itself: pass the message, not a digest.
     use rsa::signature::Verifier;
     use rsa::pkcs1v15::Signature;
 
     let sig = Signature::try_from(signature)
         .map_err(|e| EstError::csr(format!("Invalid signature format: {}", e)))?;
 
-    verifying_key.verify(&digest, &sig)
+    verifying_key.verify(data, &sig)
         .map(|_| true)
         .map_err(|_| EstError::csr("Signature verification failed"))
 }
@@ -313,24 +308,18 @@ fn verify_ecdsa_signature(
     signature: &[u8],
     curve: EcdsaCurve,
 ) -> Result<bool> {
-    use p256::ecdsa::{Signature, VerifyingKey};
-    use sha2::{Sha256, Digest};
+    use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
     // Parse ECDSA public key
     let public_key = VerifyingKey::from_sec1_bytes(spki.subject_public_key.raw_bytes())
         .map_err(|e| EstError::csr(format!("Invalid ECDSA public key: {}", e)))?;
 
-    // Hash the data
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-
     // Parse signature
     let sig = Signature::from_der(signature)
         .map_err(|e| EstError::csr(format!("Invalid ECDSA signature: {}", e)))?;
 
-    // Verify
-    public_key.verify(&digest, &sig)
+    // Verify. `verify` hashes `data` itself, with the default hash of the curve.
+    public_key.verify(data, &sig)
         .map(|_| true)
         .map_err(|_| EstError::csr("ECDSA signature verification failed"))
 }

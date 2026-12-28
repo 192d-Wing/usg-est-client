@@ -15,7 +15,7 @@
 - 🔍 **SAST**: CodeQL static analysis, security-focused clippy, and `gitleaks` secret scanning
 - 🧪 **Dynamic analysis**: coverage-guided fuzzing of the PEM/PKCS#7/CSR parsers (libFuzzer); see [DAST applicability](docs/ATO-DAST-justification.md)
 - 🔏 **Signed releases**: cosign keyless signatures + SLSA build-provenance attestation on every release artifact
-- 🛡️ **FIPS**: FIPS 140-validated cryptography via the aws-lc-rs FIPS module (`fips` feature)
+- 🛡️ **FIPS**: TLS and most PKI operations in the AWS-LC FIPS v4 module on Linux (`fips` feature); see [module version and scope](docs/fips-compliance.md#cmvp-certificates)
 - ✅ **Testing**: Cross-platform CI (Linux, macOS, Windows) on Rust stable, beta, and MSRV, with tarpaulin coverage
 - 📚 **Workflows**: [CI](.github/workflows/ci.yml) | [Security](.github/workflows/security.yml)
 
@@ -216,7 +216,7 @@ usg-est-client = { version = "2.1", default-features = false, features = ["csr-g
 | `metrics` | ❌ | Operation metrics collection |
 | `revocation` | ❌ | CRL and OCSP revocation checking |
 | `enveloped` | ❌ | CMS EnvelopedData decryption |
-| `fips` | ❌ | FIPS 140-validated cryptography via the aws-lc-rs FIPS module (TLS + PKI) |
+| `fips` | ❌ | TLS and most PKI operations in the AWS-LC FIPS module, Linux only; see [what runs in the module](docs/fips-compliance.md#what-runs-in-the-module) |
 | `windows` | ❌ | Windows platform integration (CNG key provider, certificate store, DPAPI, TPM) |
 | `cli` | ❌ | Build the `est-enroll` command-line binary |
 
@@ -246,7 +246,7 @@ This library implements all requirements from RFC 7030 (EST Protocol):
 
 | Requirement | Section | Status |
 |------------|---------|--------|
-| TLS 1.2+ required | 3.3.1 | ✅ |
+| TLS 1.1 or later (the client offers TLS 1.3 only) | 3.3.1 | ✅ |
 | Base64 Content-Transfer-Encoding | 4 | ✅ |
 | `application/pkcs10` Content-Type | 4.2 | ✅ |
 | `application/pkcs7-mime` responses | 4.1, 4.2 | ✅ |
@@ -303,12 +303,15 @@ cargo run --example simple_enroll --features csr-gen
 
 ### TLS Configuration
 
-- **TLS 1.2 minimum**: Enforced by default
+- **TLS 1.3 only**: `EstClient` and `build_rustls_config()` refuse a server that supports nothing newer than TLS 1.2
 - **Certificate validation**: Uses Mozilla's root certificates via `webpki-roots`
 - **Client authentication**: Supports mutual TLS with client certificates
 
 ### Key Management
 
+- **Default key**: `CsrBuilder` and `est-enroll` make ECDSA P-384 keys and sign with SHA-384.
+  `RenewalScheduler` makes a new P-384 key for each renewal and has no key setting, so a CA that
+  allows only P-256 refuses its requests. For another key, pass one to `CsrBuilder::with_key_pair()`
 - **Private keys**: Never transmitted over the network
 - **HSM support**: Private keys can remain in hardware security modules
 - **Secure defaults**: Non-extractable keys, sensitive data cleared from memory
@@ -417,7 +420,7 @@ This project is in active use. See [CHANGELOG.md](CHANGELOG.md) for version hist
 
 **Current Version**: 2.2.0
 
-**Stability**: Core EST operations and the FIPS-validated crypto path are stable and production-ready. Advanced features (HSM, renewal, metrics, revocation) are feature-gated and maturing.
+**Stability**: Core EST operations are stable and production-ready. Advanced features (HSM, renewal, metrics, revocation) are feature-gated and maturing.
 
 ## Support
 

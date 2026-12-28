@@ -32,7 +32,7 @@ This Control Traceability Matrix maps NIST SP 800-53 Rev 5 security controls to 
 | **IA-2** | Identification and Authentication | ✅ Satisfied | `src/client.rs` (HTTP Basic Auth)<br/>`src/tls.rs` (TLS client cert) | Auth testing, enrollment logs | N/A |
 | **IA-5** | Authenticator Management | ✅ Satisfied | `src/auto_enroll/config.rs:322-348` (password resolution)<br/>`src/csr.rs` (key generation) | Password sources, NIST SP 800-22 tests | N/A |
 | **IA-8** | Identification (Non-Org Users) | ⚪ Not Applicable | N/A (organizational system only) | System architecture | N/A |
-| **SC-8** | Transmission Confidentiality | ✅ Satisfied | `src/tls.rs:45-89` (TLS 1.2/1.3)<br/>`src/fips/algorithms.rs` (cipher enforcement) | testssl.sh report (A+ rating) | N/A |
+| **SC-8** | Transmission Confidentiality | ✅ Satisfied | `src/tls.rs` (`EstClient` and `build_rustls_config()`: TLS 1.3 only)<br/>`src/fips/algorithms.rs` (cipher enforcement) | testssl.sh report (A+ rating) | N/A |
 | **SC-12** | Cryptographic Key Management | ⚠️ Other than Satisfied | `src/csr.rs` (key generation)<br/>`src/hsm/software.rs` (key operations)<br/>File storage (temporary) | Key generation tests | SC-001 |
 | **SC-13** | Cryptographic Protection | ✅ Satisfied | `src/fips/mod.rs` (FIPS mode)<br/>`src/fips/algorithms.rs` (algorithm enforcement) | FIPS compliance tests | N/A |
 | **SC-23** | Session Authenticity | ✅ Satisfied | `src/dod/validation.rs` (cert validation)<br/>`src/revocation.rs` (OCSP/CRL) | Certificate validation tests | N/A |
@@ -93,7 +93,7 @@ This Control Traceability Matrix maps NIST SP 800-53 Rev 5 security controls to 
 
 | Module | File | Controls | Description |
 |--------|------|----------|-------------|
-| TLS Configuration | `src/tls.rs:45-89` | SC-8 | TLS 1.2/1.3, strong ciphers |
+| TLS Configuration | `src/tls.rs` | SC-8 | TLS 1.3 only in `EstClient` and `build_rustls_config()` |
 | Key Generation | `src/csr.rs`, `src/hsm/software.rs` | SC-12 | Cryptographic key generation and rotation |
 | FIPS Mode | `src/fips/mod.rs` | SC-13 | FIPS 140-2 compliance |
 | Algorithm Enforcement | `src/fips/algorithms.rs` | SC-8, SC-13 | FIPS-approved algorithm restriction |
