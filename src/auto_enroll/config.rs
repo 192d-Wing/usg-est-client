@@ -61,7 +61,18 @@ impl AutoEnrollConfig {
     ///
     /// Returns an error if the TOML is invalid or missing required fields.
     pub fn from_toml(toml_str: &str) -> Result<Self, EstError> {
-        toml::from_str(toml_str).map_err(|e| EstError::config(format!("Invalid TOML: {e}")))
+        toml::from_str(toml_str).map_err(|e| {
+            // The full error quotes the line, which can hold a misplaced password
+            // (NIST SP 800-53 Rev 5: SI-11).
+            let line = e
+                .span()
+                .and_then(|span| toml_str.get(..span.start))
+                .map_or(1, |before| before.matches('\n').count() + 1);
+            EstError::config(format!(
+                "Invalid TOML: line {line}: {}",
+                without_value(e.message())
+            ))
+        })
     }
 
     /// Serialize configuration to a TOML string.
@@ -115,7 +126,6 @@ impl AutoEnrollConfig {
             let expanded = expand_variables(&path.to_string_lossy())?;
             *path = PathBuf::from(expanded);
         }
-        // key_path is deprecated and ignored (CNG used instead)
 
         // Expand logging section
         if let Some(ref mut path) = self.logging.path {
@@ -127,6 +137,8 @@ impl AutoEnrollConfig {
     }
 
     /// Validate the configuration for completeness and consistency.
+    ///
+    /// A setting that nothing in this crate carries out is an error too.
     ///
     /// # Errors
     ///
@@ -159,12 +171,11 @@ impl AutoEnrollConfig {
                 }
             }
             AuthMethod::ClientCert => {
-                let has_store = self.authentication.cert_store.is_some();
                 let has_files = self.authentication.cert_path.is_some()
                     && self.authentication.key_path.is_some();
-                if !has_store && !has_files {
+                if !has_files {
                     errors.push(
-                        "authentication requires either cert_store or (cert_path + key_path)"
+                        "authentication.cert_path and key_path are required for client_cert method"
                             .to_string(),
                     );
                 }
@@ -183,12 +194,9 @@ impl AutoEnrollConfig {
                 errors
                     .push("renewal.threshold_days must be > 0 when renewal is enabled".to_string());
             }
-            if self.renewal.check_interval_hours == 0 {
-                errors.push(
-                    "renewal.check_interval_hours must be > 0 when renewal is enabled".to_string(),
-                );
-            }
         }
+
+        self.refuse_unsupported(&mut errors);
 
         if errors.is_empty() {
             Ok(())
@@ -198,6 +206,255 @@ impl AutoEnrollConfig {
                 errors.join("\n  - ")
             )))
         }
+    }
+
+    /// Refuse every setting that neither the Windows service nor `est-enroll` carries out.
+    /// Ignoring one would hide that, for example, a key is not in the TPM
+    /// (NIST SP 800-53 Rev 5: CM-6).
+    fn refuse_unsupported(&self, errors: &mut Vec<String>) {
+        refuse(
+            errors,
+            self.server.channel_binding == Some(true),
+            "server.channel_binding",
+            "remove it: the certificate request has no channel binding value",
+        );
+        self.refuse_unused_trust(errors);
+        self.refuse_unsupported_authentication(errors);
+        self.refuse_unsupported_certificate(errors);
+        self.refuse_unsupported_renewal_and_storage(errors);
+        self.refuse_unsupported_logging_and_service(errors);
+    }
+
+    /// With `ca_bundle_path` but without `mode = "explicit"`, public CAs would be trusted.
+    fn refuse_unused_trust(&self, errors: &mut Vec<String>) {
+        let trust = &self.trust;
+        refuse(
+            errors,
+            trust.ca_bundle_path.is_some() && trust.mode != TrustMode::Explicit,
+            "trust.ca_bundle_path in this trust.mode",
+            "set trust.mode = \"explicit\" or remove it",
+        );
+        refuse(
+            errors,
+            trust.bootstrap_fingerprint.is_some() && trust.mode != TrustMode::Bootstrap,
+            "trust.bootstrap_fingerprint in this trust.mode",
+            "set trust.mode = \"bootstrap\" or remove it",
+        );
+    }
+
+    fn refuse_unsupported_authentication(&self, errors: &mut Vec<String>) {
+        let auth = &self.authentication;
+        refuse(
+            errors,
+            auth.method != AuthMethod::HttpBasic
+                && (auth.username.is_some() || auth.password_source.is_some()),
+            "authentication.username or password_source with this method",
+            "set authentication.method = \"http_basic\" or remove them",
+        );
+        refuse(
+            errors,
+            auth.method != AuthMethod::ClientCert
+                && (auth.cert_path.is_some() || auth.key_path.is_some()),
+            "authentication.cert_path or key_path with this method",
+            "set authentication.method = \"client_cert\" or remove them",
+        );
+        refuse(
+            errors,
+            auth.password_source
+                .as_deref()
+                .is_some_and(|source| !is_password_source(source)),
+            // Without the value: it can be a password.
+            "this value of authentication.password_source",
+            "use \"env:NAME\", \"file:PATH\", \"credential_manager\" or \
+             \"credential_manager:TARGET\"",
+        );
+        refuse(
+            errors,
+            auth.method == AuthMethod::Auto,
+            "authentication.method = \"auto\"",
+            "set \"http_basic\", \"client_cert\" or \"none\"",
+        );
+        refuse(
+            errors,
+            auth.cert_store.is_some(),
+            "authentication.cert_store",
+            "use cert_path and key_path",
+        );
+        refuse(
+            errors,
+            auth.cert_thumbprint.is_some(),
+            "authentication.cert_thumbprint",
+            "use cert_path and key_path",
+        );
+    }
+
+    fn refuse_unsupported_certificate(&self, errors: &mut Vec<String>) {
+        if let Some(ref san) = self.certificate.san {
+            refuse(
+                errors,
+                san.include_ip,
+                "certificate.san.include_ip",
+                "list the addresses in certificate.san.ip",
+            );
+            let mut names = san.dns.iter().chain(&san.email).chain(&san.uri);
+            refuse(
+                errors,
+                // RFC 5280 Section 4.2.1.6: these names are IA5String.
+                names.any(|name| name.is_empty() || !name.is_ascii()),
+                "an empty or non-ASCII name in certificate.san",
+                "write international domain names in the form xn--...",
+            );
+        }
+        if let Some(ref key) = self.certificate.key {
+            refuse(
+                errors,
+                key.provider == KeyProvider::Tpm,
+                "certificate.key.provider = \"tpm\"",
+                "on Windows, set storage.cng_provider = \"Microsoft Platform Crypto Provider\"",
+            );
+            refuse(
+                errors,
+                key.provider == KeyProvider::Pkcs11,
+                "certificate.key.provider = \"pkcs11\"",
+                "remove it",
+            );
+            refuse(
+                errors,
+                !key.non_exportable,
+                "certificate.key.non_exportable = false",
+                "remove it: the service never makes exportable keys",
+            );
+            refuse(
+                errors,
+                key.attestation,
+                "certificate.key.attestation",
+                "remove it",
+            );
+        }
+        if let Some(ref extensions) = self.certificate.extensions {
+            refuse(
+                errors,
+                !extensions.key_usage.iter().all(|u| u.is_supported()),
+                "a value in certificate.extensions.key_usage",
+                "use only digital_signature, key_encipherment and key_agreement",
+            );
+            refuse(
+                errors,
+                !extensions
+                    .extended_key_usage
+                    .iter()
+                    .all(|u| u.is_supported()),
+                "a value in certificate.extensions.extended_key_usage",
+                "use only client_auth and server_auth",
+            );
+        }
+    }
+
+    fn refuse_unsupported_renewal_and_storage(&self, errors: &mut Vec<String>) {
+        let hourly = "remove it: the service checks, and tries again, every hour";
+        let renewal = &self.renewal;
+        refuse(
+            errors,
+            renewal.check_interval_hours != 1,
+            "renewal.check_interval_hours other than 1",
+            hourly,
+        );
+        refuse(
+            errors,
+            renewal.max_retries.is_some(),
+            "renewal.max_retries",
+            hourly,
+        );
+        refuse(
+            errors,
+            renewal.retry_delay_minutes.is_some(),
+            "renewal.retry_delay_minutes",
+            hourly,
+        );
+
+        let storage = &self.storage;
+        let store = "remove it: the service uses storage.windows_store, and est-enroll saves \
+                     no files";
+        refuse(
+            errors,
+            storage.cert_path.is_some(),
+            "storage.cert_path",
+            store,
+        );
+        #[allow(deprecated)]
+        let has_key_path = storage.key_path.is_some();
+        refuse(errors, has_key_path, "storage.key_path", store);
+        refuse(
+            errors,
+            storage.chain_path.is_some(),
+            "storage.chain_path",
+            store,
+        );
+        refuse(
+            errors,
+            storage.archive_old,
+            "storage.archive_old",
+            "remove it: the old certificate stays in the store",
+        );
+    }
+
+    fn refuse_unsupported_logging_and_service(&self, errors: &mut Vec<String>) {
+        let logging = &self.logging;
+        let fixed = "remove it: the service logs to the Windows Event Log and to stderr";
+        refuse(
+            errors,
+            logging.level != "info",
+            "logging.level other than \"info\"",
+            fixed,
+        );
+        refuse(errors, logging.path.is_some(), "logging.path", fixed);
+        refuse(
+            errors,
+            logging.windows_event_log == Some(false),
+            "logging.windows_event_log = false",
+            fixed,
+        );
+        refuse(errors, logging.json_format, "logging.json_format", fixed);
+        refuse(
+            errors,
+            logging.max_size_mb.is_some(),
+            "logging.max_size_mb",
+            fixed,
+        );
+        refuse(
+            errors,
+            logging.max_files.is_some(),
+            "logging.max_files",
+            fixed,
+        );
+
+        let service = &self.service;
+        let installer = "remove it: set this when you install the service";
+        refuse(
+            errors,
+            // `ServiceConfig::default()` leaves the start type empty.
+            !matches!(service.start_type.as_str(), "" | "automatic"),
+            "service.start_type other than \"automatic\"",
+            installer,
+        );
+        refuse(
+            errors,
+            service.run_as.is_some(),
+            "service.run_as",
+            installer,
+        );
+        refuse(
+            errors,
+            !service.dependencies.is_empty(),
+            "service.dependencies",
+            installer,
+        );
+        refuse(
+            errors,
+            service.health_check_port.is_some(),
+            "service.health_check_port",
+            "remove it",
+        );
     }
 
     /// Validate trust configuration.
@@ -256,34 +513,7 @@ impl AutoEnrollConfig {
 
         builder = self.set_trust_anchors(builder)?;
 
-        // Set authentication
-        match self.authentication.method {
-            AuthMethod::HttpBasic => {
-                if let (Some(username), Some(_password_source)) = (
-                    &self.authentication.username,
-                    &self.authentication.password_source,
-                ) {
-                    // For now, we'll use an empty password - real implementation would
-                    // fetch from credential manager or environment
-                    let password = self.resolve_password()?;
-                    builder = builder.http_auth(username.clone(), password);
-                }
-            }
-            AuthMethod::ClientCert => {
-                if let (Some(cert_path), Some(key_path)) = (
-                    &self.authentication.cert_path,
-                    &self.authentication.key_path,
-                ) {
-                    let cert_pem =
-                        std::fs::read(cert_path).map_err(|e| EstError::config(format!("{e}")))?;
-                    let key_pem =
-                        std::fs::read(key_path).map_err(|e| EstError::config(format!("{e}")))?;
-                    builder = builder.client_identity_pem(cert_pem, key_pem);
-                }
-                // Windows cert store handling would go here for Windows builds
-            }
-            AuthMethod::Auto | AuthMethod::None => {}
-        }
+        builder = self.set_authentication(builder)?;
 
         // Enable channel binding if configured
         if self.server.channel_binding.unwrap_or(false) {
@@ -293,6 +523,44 @@ impl AutoEnrollConfig {
         builder
             .build()
             .map_err(|e| EstError::config(format!("Failed to build config: {e}")))
+    }
+
+    /// Set the credentials. A method that would send none is an error here too: a caller can
+    /// skip `validate`.
+    fn set_authentication(
+        &self,
+        builder: EstClientConfigBuilder,
+    ) -> Result<EstClientConfigBuilder, EstError> {
+        let auth = &self.authentication;
+        match auth.method {
+            AuthMethod::HttpBasic => {
+                let username = auth
+                    .username
+                    .clone()
+                    .ok_or_else(|| EstError::config("authentication.username is required"))?;
+                let password = self.resolve_password()?;
+                if password.is_empty() {
+                    return Err(EstError::config("The password is empty"));
+                }
+                Ok(builder.http_auth(username, password))
+            }
+            AuthMethod::ClientCert => {
+                let (Some(cert_path), Some(key_path)) = (&auth.cert_path, &auth.key_path) else {
+                    return Err(EstError::config(
+                        "authentication.cert_path and key_path are required for client_cert",
+                    ));
+                };
+                let cert_pem =
+                    std::fs::read(cert_path).map_err(|e| EstError::config(format!("{e}")))?;
+                let key_pem =
+                    std::fs::read(key_path).map_err(|e| EstError::config(format!("{e}")))?;
+                Ok(builder.client_identity_pem(cert_pem, key_pem))
+            }
+            AuthMethod::Auto => Err(EstError::config(
+                "authentication.method = \"auto\" is not supported",
+            )),
+            AuthMethod::None => Ok(builder),
+        }
     }
 
     /// Set trust anchors.
@@ -356,9 +624,8 @@ impl AutoEnrollConfig {
                 .map(|s| s.trim().to_string())
                 .map_err(|e| EstError::config(format!("Failed to read password file: {e}")))
         } else {
-            Err(EstError::config(format!(
-                "Unknown password_source: {source}"
-            )))
+            // Without the value: it can be a password.
+            Err(EstError::config("Unknown authentication.password_source"))
         }
     }
 
@@ -456,6 +723,33 @@ impl AutoEnrollConfig {
             "Windows Credential Manager is only available on Windows",
         ))
     }
+}
+
+/// Add an error for a setting that has no effect.
+fn refuse(errors: &mut Vec<String>, is_set: bool, setting: &str, instead: &str) {
+    if is_set {
+        errors.push(format!("{setting} is not supported: {instead}"));
+    }
+}
+
+/// Remove the value from a message of serde, such as "unknown variant `VALUE`, expected ...".
+fn without_value(message: &str) -> String {
+    for kind in ["invalid type", "invalid value", "unknown variant"] {
+        if message.starts_with(kind) {
+            // The last one, because the value can contain the same words.
+            let expected = message.rfind(", expected ").map_or("", |i| &message[i..]);
+            return format!("{kind}{expected}");
+        }
+    }
+    message.to_string()
+}
+
+/// Whether `resolve_password` knows this source.
+fn is_password_source(source: &str) -> bool {
+    source == "credential_manager"
+        || ["env:", "file:", "credential_manager:"]
+            .iter()
+            .any(|prefix| source.starts_with(prefix))
 }
 
 /// Parse a SHA-256 fingerprint: 64 hex digits, with or without colons between the bytes, and
@@ -797,6 +1091,16 @@ pub enum KeyUsage {
     DecipherOnly,
 }
 
+impl KeyUsage {
+    /// Whether the Windows service can ask for this usage.
+    fn is_supported(self) -> bool {
+        matches!(
+            self,
+            Self::DigitalSignature | Self::KeyEncipherment | Self::KeyAgreement
+        )
+    }
+}
+
 /// Extended key usage purposes.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -823,6 +1127,13 @@ pub enum ExtendedKeyUsage {
     SmartCardLogon,
 }
 
+impl ExtendedKeyUsage {
+    /// Whether the Windows service can ask for this usage.
+    fn is_supported(self) -> bool {
+        matches!(self, Self::ClientAuth | Self::ServerAuth)
+    }
+}
+
 /// Renewal configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -835,17 +1146,20 @@ pub struct RenewalConfig {
     #[serde(default = "default_threshold_days")]
     pub threshold_days: u32,
 
-    /// Hours between expiration checks.
+    /// Hours between expiration checks. The service checks every hour, so
+    /// [`AutoEnrollConfig::validate`] refuses other values.
     #[serde(default = "default_check_interval")]
     pub check_interval_hours: u32,
 
-    /// Maximum retry attempts for failed renewals.
-    #[serde(default = "default_max_retries")]
-    pub max_retries: u32,
+    /// Maximum retry attempts for failed renewals. Not supported: refused by
+    /// [`AutoEnrollConfig::validate`].
+    #[serde(default)]
+    pub max_retries: Option<u32>,
 
-    /// Minutes between retry attempts (base value for exponential backoff).
-    #[serde(default = "default_retry_delay")]
-    pub retry_delay_minutes: u32,
+    /// Minutes between retry attempts. Not supported: refused by
+    /// [`AutoEnrollConfig::validate`].
+    #[serde(default)]
+    pub retry_delay_minutes: Option<u32>,
 }
 
 impl Default for RenewalConfig {
@@ -853,9 +1167,9 @@ impl Default for RenewalConfig {
         Self {
             enabled: true,
             threshold_days: 30,
-            check_interval_hours: 6,
-            max_retries: 5,
-            retry_delay_minutes: 30,
+            check_interval_hours: 1,
+            max_retries: None,
+            retry_delay_minutes: None,
         }
     }
 }
@@ -865,15 +1179,7 @@ fn default_threshold_days() -> u32 {
 }
 
 fn default_check_interval() -> u32 {
-    6
-}
-
-fn default_max_retries() -> u32 {
-    5
-}
-
-fn default_retry_delay() -> u32 {
-    30
+    1
 }
 
 /// Certificate storage configuration.
@@ -889,12 +1195,11 @@ pub struct StorageConfig {
     #[serde(default)]
     pub friendly_name: Option<String>,
 
-    /// CNG storage provider name (Windows only).
+    /// CNG storage provider name. Only the Windows service uses it.
     /// Examples: "Microsoft Software Key Storage Provider" (default),
     ///           "Microsoft Platform Crypto Provider" (TPM),
     ///           "Microsoft Smart Card Key Storage Provider"
     #[serde(default)]
-    #[cfg(windows)]
     pub cng_provider: Option<String>,
 
     /// Path to save certificate (PEM format).
@@ -903,11 +1208,11 @@ pub struct StorageConfig {
 
     /// Path to save private key (PEM format).
     /// DEPRECATED: Private keys are now stored in Windows CNG.
-    /// This field is ignored and will be removed in a future version.
+    /// [`AutoEnrollConfig::validate`] refuses it, and a future version will remove it.
     #[serde(default)]
     #[deprecated(
         since = "1.1.0",
-        note = "Private keys are now stored in Windows CNG. This field is ignored."
+        note = "Private keys are now stored in Windows CNG. AutoEnrollConfig::validate refuses this field."
     )]
     pub key_path: Option<PathBuf>,
 
@@ -932,9 +1237,10 @@ pub struct LoggingConfig {
     #[serde(default)]
     pub path: Option<PathBuf>,
 
-    /// Enable Windows Event Log integration.
+    /// Windows Event Log integration. The service always uses it, so
+    /// [`AutoEnrollConfig::validate`] refuses `false`.
     #[serde(default)]
-    pub windows_event_log: bool,
+    pub windows_event_log: Option<bool>,
 
     /// Enable structured JSON logging.
     #[serde(default)]
@@ -954,7 +1260,7 @@ impl Default for LoggingConfig {
         Self {
             level: "info".to_string(),
             path: None,
-            windows_event_log: false,
+            windows_event_log: None,
             json_format: false,
             max_size_mb: None,
             max_files: None,
@@ -1054,11 +1360,10 @@ extended_key_usage = ["client_auth"]
 [renewal]
 enabled = true
 threshold_days = 30
-check_interval_hours = 6
+check_interval_hours = 1
 
 [storage]
-cert_path = "/path/to/cert.pem"
-key_path = "/path/to/key.pem"
+windows_store = "LocalMachine\\My"
 
 [logging]
 level = "info"
@@ -1072,6 +1377,7 @@ level = "info"
             config.certificate.key.as_ref().unwrap().algorithm,
             KeyAlgorithm::EcdsaP256
         );
+        config.validate().unwrap();
     }
 
     #[test]
@@ -1243,7 +1549,8 @@ common_name = "test"
         let result = config.validate();
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("cert_store") || err.contains("cert_path"));
+        assert!(err.contains("cert_path"));
+        assert!(config.to_est_client_config().is_err());
     }
 
     #[test]
@@ -1529,7 +1836,7 @@ max_files = 5
 
         let config = AutoEnrollConfig::from_toml(toml).unwrap();
         assert_eq!(config.logging.level, "debug");
-        assert!(config.logging.windows_event_log);
+        assert_eq!(config.logging.windows_event_log, Some(true));
         assert!(config.logging.json_format);
         assert_eq!(config.logging.max_size_mb, Some(10));
         assert_eq!(config.logging.max_files, Some(5));
@@ -1615,13 +1922,13 @@ common_name = "test"
         // Renewal defaults
         assert!(config.renewal.enabled);
         assert_eq!(config.renewal.threshold_days, 30);
-        assert_eq!(config.renewal.check_interval_hours, 6);
-        assert_eq!(config.renewal.max_retries, 5);
-        assert_eq!(config.renewal.retry_delay_minutes, 30);
+        assert_eq!(config.renewal.check_interval_hours, 1);
+        assert_eq!(config.renewal.max_retries, None);
+        assert_eq!(config.renewal.retry_delay_minutes, None);
 
         // Logging defaults
         assert_eq!(config.logging.level, "info");
-        assert!(!config.logging.windows_event_log);
+        assert_eq!(config.logging.windows_event_log, None);
         assert!(!config.logging.json_format);
 
         // Service defaults (uses Default trait when section is missing)
@@ -1695,23 +2002,203 @@ common_name = "test"
         assert!(config.validate().is_ok());
     }
 
+    /// A minimal valid configuration, with `extra` added to it.
+    fn with_extra(extra: &str) -> AutoEnrollConfig {
+        let toml = format!(
+            "[server]\nurl = \"https://est.example.com\"\n\
+             [certificate]\ncommon_name = \"test\"\n{extra}\n"
+        );
+        AutoEnrollConfig::from_toml(&toml).unwrap_or_else(|e| panic!("{extra}: {e}"))
+    }
+
     #[test]
-    fn test_valid_config_with_client_cert_store() {
-        let toml = r#"
-[server]
-url = "https://est.example.com"
+    fn test_settings_without_effect_are_refused() {
+        for (section, setting) in [
+            ("authentication", "method = \"auto\""),
+            ("authentication", "cert_store = \"LocalMachine\\\\My\""),
+            ("authentication", "cert_thumbprint = \"auto\""),
+            ("certificate.san", "include_ip = true"),
+            ("certificate.key", "provider = \"tpm\""),
+            ("certificate.key", "provider = \"pkcs11\""),
+            ("certificate.key", "non_exportable = false"),
+            ("certificate.key", "attestation = true"),
+            ("renewal", "check_interval_hours = 6"),
+            ("renewal", "enabled = false\ncheck_interval_hours = 6"),
+            ("renewal", "max_retries = 5"),
+            ("renewal", "retry_delay_minutes = 30"),
+            ("storage", "cert_path = \"/etc/est/cert.pem\""),
+            ("storage", "key_path = \"/etc/est/key.pem\""),
+            ("storage", "chain_path = \"/etc/est/chain.pem\""),
+            ("storage", "archive_old = true"),
+            ("logging", "level = \"debug\""),
+            ("logging", "path = \"/var/log/est.log\""),
+            ("logging", "windows_event_log = false"),
+            ("logging", "json_format = true"),
+            ("logging", "max_size_mb = 10"),
+            ("logging", "max_files = 5"),
+            ("service", "start_type = \"delayed\""),
+            ("service", "run_as = \"NetworkService\""),
+            ("service", "dependencies = [\"Tcpip\"]"),
+            ("service", "health_check_port = 8080"),
+        ] {
+            let error = with_extra(&format!("[{section}]\n{setting}"))
+                .validate()
+                .expect_err(setting)
+                .to_string();
+            let name = setting.lines().last().unwrap().split(' ').next().unwrap();
+            assert!(error.contains(&format!("{section}.{name}")), "{error}");
+            assert!(error.contains("is not supported"), "{error}");
+            // One error only, so the rest of the configuration is accepted.
+            assert_eq!(error.matches("\n  - ").count(), 1, "{error}");
+        }
+    }
 
-[authentication]
-method = "client_cert"
-cert_store = "LocalMachine\\My"
-cert_thumbprint = "auto"
+    #[test]
+    fn test_unused_trust_and_credentials_are_refused() {
+        let fingerprint = "0c".repeat(32);
+        for (settings, name) in [
+            // Without a mode, the public CAs would be trusted.
+            ("[trust]\nca_bundle_path = \"ca.pem\"", "ca_bundle_path"),
+            (
+                &*format!("[trust]\nbootstrap_fingerprint = \"{fingerprint}\""),
+                "bootstrap_fingerprint",
+            ),
+            ("[authentication]\nusername = \"user\"", "username"),
+            (
+                "[authentication]\npassword_source = \"env:X\"",
+                "password_source",
+            ),
+            ("[authentication]\nkey_path = \"key.pem\"", "key_path"),
+        ] {
+            let error = with_extra(settings).validate().unwrap_err().to_string();
+            assert!(error.contains(name), "{error}");
+        }
 
-[certificate]
-common_name = "test"
-"#;
+        let mut binding = with_extra("");
+        binding.server.channel_binding = Some(true);
+        assert!(binding.validate().is_err());
+        binding.server.channel_binding = Some(false);
+        binding.validate().unwrap();
+    }
 
-        let config = AutoEnrollConfig::from_toml(toml).unwrap();
-        assert!(config.validate().is_ok());
+    /// A password in the wrong place must not get into the log.
+    #[test]
+    fn test_errors_do_not_show_a_password() {
+        let config = with_extra(
+            "[authentication]\nmethod = \"http_basic\"\nusername = \"user\"\n\
+             password_source = \"hunter2\"",
+        );
+        let toml = "[server]\nurl = \"https://est.example.com\"\n\
+                    [authentication]\npassword = \"hunter2\"\n";
+        let parse_error = AutoEnrollConfig::from_toml(toml).unwrap_err().to_string();
+        assert!(parse_error.contains("line 4"), "{parse_error}");
+        for error in [
+            config.validate().unwrap_err().to_string(),
+            config.to_est_client_config().unwrap_err().to_string(),
+            parse_error,
+        ] {
+            assert!(error.contains("password"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_type_errors_do_not_show_the_value() {
+        for setting in [
+            "password_source = 12345678",
+            "method = \"12345678\"",
+            "method = \"12345678, expected 12345678\"",
+            "username = [\"12345678\"]",
+        ] {
+            let toml = format!("[authentication]\n{setting}\n");
+            let error = AutoEnrollConfig::from_toml(&toml).unwrap_err().to_string();
+            assert!(error.contains("line 2: "), "{error}");
+            assert!(error.contains(", expected "), "{error}");
+            assert!(!error.contains("12345678"), "{error}");
+        }
+    }
+
+    /// The CSR builder panics on these names.
+    #[test]
+    fn test_san_names_must_be_ascii() {
+        for san in [
+            "dns = [\"m\u{fc}nchen.example\"]",
+            "dns = [\"\"]",
+            "email = [\"j\u{f6}rg@example.com\"]",
+            "uri = [\"https://example.com/\u{e9}\"]",
+        ] {
+            let config = with_extra(&format!("[certificate.san]\n{san}"));
+            assert!(config.validate().is_err(), "{san}");
+        }
+        with_extra("[certificate.san]\ndns = [\"xn--mnchen-3ya.example\"]")
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_usages_that_the_service_cannot_request_are_refused() {
+        let check = |list: &str, usage: &str| {
+            with_extra(&format!("[certificate.extensions]\n{list} = [\"{usage}\"]")).validate()
+        };
+        for usage in ["digital_signature", "key_encipherment", "key_agreement"] {
+            check("key_usage", usage).unwrap();
+        }
+        for usage in [
+            "non_repudiation",
+            "data_encipherment",
+            "key_cert_sign",
+            "crl_sign",
+            "encipher_only",
+            "decipher_only",
+        ] {
+            assert!(check("key_usage", usage).is_err(), "{usage}");
+        }
+        for usage in ["client_auth", "server_auth"] {
+            check("extended_key_usage", usage).unwrap();
+        }
+        for usage in [
+            "code_signing",
+            "email_protection",
+            "time_stamping",
+            "ocsp_signing",
+            "smart_card_logon",
+        ] {
+            assert!(check("extended_key_usage", usage).is_err(), "{usage}");
+        }
+    }
+
+    #[test]
+    fn test_settings_that_state_the_behavior_are_accepted() {
+        with_extra(
+            "[certificate.san]\ninclude_ip = false\n\
+             [certificate.key]\nprovider = \"cng\"\nnon_exportable = true\nattestation = false\n\
+             [renewal]\ncheck_interval_hours = 1\n\
+             [storage]\narchive_old = false\n\
+             cng_provider = \"Microsoft Platform Crypto Provider\"\n\
+             [logging]\nlevel = \"info\"\nwindows_event_log = true\njson_format = false\n\
+             [service]\nstart_type = \"automatic\"",
+        )
+        .validate()
+        .unwrap();
+    }
+
+    /// `to_est_client_config` never builds a client that silently sends no credentials.
+    #[test]
+    fn test_client_config_needs_the_credentials() {
+        for authentication in [
+            "method = \"auto\"",
+            "method = \"http_basic\"",
+            "method = \"http_basic\"\nusername = \"user\"",
+            "method = \"http_basic\"\npassword_source = \"env:EST_PASSWORD\"",
+            "method = \"client_cert\"",
+            "method = \"client_cert\"\ncert_store = \"LocalMachine\\\\My\"",
+        ] {
+            let config = with_extra(&format!("[authentication]\n{authentication}"));
+            assert!(config.to_est_client_config().is_err(), "{authentication}");
+        }
+        with_extra("[authentication]\nmethod = \"none\"")
+            .to_est_client_config()
+            .unwrap();
     }
 
     #[test]
@@ -1883,7 +2370,7 @@ common_name = "test"
     }
 
     #[test]
-    fn test_validation_disabled_renewal_allows_zero_values() {
+    fn test_validation_disabled_renewal_allows_zero_threshold() {
         let toml = r#"
 [server]
 url = "https://est.example.com"
@@ -1894,11 +2381,9 @@ common_name = "test"
 [renewal]
 enabled = false
 threshold_days = 0
-check_interval_hours = 0
 "#;
 
         let config = AutoEnrollConfig::from_toml(toml).unwrap();
-        // When renewal is disabled, zero values should be allowed
         assert!(config.validate().is_ok());
     }
 }

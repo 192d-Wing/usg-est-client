@@ -5,7 +5,7 @@
 # Place this file at C:\ProgramData\Department of War\EST\config.toml
 #
 # Every setting in this file has an effect in the Windows service, and the loader refuses
-# settings that it does not know. More examples are in examples/config. For DoD deployments,
+# settings that it does not know or that have no effect. More examples are in examples/config. For DoD deployments,
 # also read the notes and the checklist in examples/config/dod-hardened.toml.
 
 # ==============================================================================
@@ -99,8 +99,7 @@ threshold_days = 30
 windows_store = "LocalMachine\\My"
 friendly_name = "EST Auto-Enrolled Certificate"
 
-# To keep the key in the TPM. Only the Windows programs know this setting: est-enroll on
-# another system refuses the file with it.
+# To keep the key in the TPM
 # cng_provider = "Microsoft Platform Crypto Provider"
 
 # ==============================================================================

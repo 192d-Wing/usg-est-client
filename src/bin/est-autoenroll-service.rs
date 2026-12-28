@@ -75,29 +75,30 @@
 //! ## Example Configuration
 //!
 //! ```toml
-//! [est]
-//! server = "https://est.example.mil/.well-known/est"
+//! [server]
+//! url = "https://est.example.mil"
+//!
+//! [trust]
+//! mode = "explicit"
+//! ca_bundle_path = "C:\\ProgramData\\Department of War\\EST\\ca-bundle.pem"
+//!
+//! [authentication]
+//! method = "http_basic"
 //! username = "enrollment-user"
-//! password = "secret"
+//! password_source = "credential_manager:est-enrollment"
 //!
 //! [certificate]
-//! common_name = "SERVER01.example.mil"
+//! common_name = "server01.example.mil"
 //! organization = "Department of War"
-//! organizational_unit = "IT Services"
-//! country = "US"
 //!
-//! [[certificate.san_dns]]
-//! value = "server01.example.mil"
+//! [certificate.san]
+//! dns = ["server01.example.mil"]
 //!
-//! [[certificate.san_dns]]
-//! value = "server01.local"
-//!
-//! [key]
-//! algorithm = "RSA"
-//! rsa_bits = 2048
+//! [certificate.key]
+//! algorithm = "ecdsa-p384"
 //!
 //! [storage]
-//! store = "LocalMachine\\My"
+//! windows_store = "LocalMachine\\My"
 //! friendly_name = "EST Auto-Enrolled Certificate"
 //! cng_provider = "Microsoft Software Key Storage Provider"  # Optional, defaults to software
 //! ```
@@ -122,27 +123,19 @@
 //!    - Configurable from current configuration settings
 //!
 //! 4. **EST Re-enrollment**: Submits CSR using `client.simple_reenroll(csr_der)`
-//!    - Authenticates with existing certificate (proves ownership)
-//!    - EST server validates existing cert before issuing new one
+//!    - Authenticates with the method in `[authentication]`, as at enrollment
 //!    - Sends to `/simplereenroll` endpoint (RFC 7030 §4.2.2)
 //!
 //! 5. **Response Handling**: Processes renewal response
 //!    - **Issued**: New certificate ready immediately
 //!    - **Pending**: Manual approval required, retry after delay
 //!
-//! 6. **Certificate Archival** (optional): Archives old certificate before replacement
-//!    - Marks old certificate as archived in store metadata
-//!    - Preserves audit trail of certificate history
-//!    - Configurable via `storage.archive_old` setting
-//!
-//! 7. **New Certificate Import**: Imports renewed certificate to Windows store
-//!    - Replaces old certificate with new one
+//! 6. **New Certificate Import**: Imports renewed certificate to Windows store
 //!    - Maintains same friendly name and store location
 //!    - Returns new certificate thumbprint
 //!
-//! 8. **New Key Association**: Associates new CNG private key with renewed certificate
+//! 7. **New Key Association**: Associates new CNG private key with renewed certificate
 //!    - Fresh key stored securely in CNG provider
-//!    - Old key can be archived or deleted as per policy
 //!    - Keys protected by Windows DPAPI or TPM
 //!
 //! ## Renewal Triggers
@@ -165,11 +158,9 @@
 //! ```toml
 //! [renewal]
 //! threshold_days = 30  # Renew when 30 or fewer days remaining
-//! check_interval_secs = 3600  # Check every hour
-//!
-//! [storage]
-//! archive_old = true  # Archive old certificate before replacement
 //! ```
+//!
+//! The service checks every hour.
 //!
 //! # Certificate Expiration Checking
 //!
@@ -301,7 +292,7 @@ fn run_service_mode() -> ExitCode {
                 .with_filter(tracing_subscriber::filter::LevelFilter::INFO);
             let subscriber = tracing_subscriber::registry()
                 .with(stderr_layer)
-                .with(event_log);
+                .with(event_log.with_filter(tracing_subscriber::filter::LevelFilter::INFO));
             tracing::subscriber::set_global_default(subscriber)
                 .expect("Failed to set tracing subscriber");
         }

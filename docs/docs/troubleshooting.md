@@ -238,9 +238,8 @@ Error: Request timed out after 60 seconds
 
 3. **Verify proxy settings:**
 
-   ```toml
-   [proxy]
-   https_proxy = "http://proxy.example.com:8080"
+   ```bash
+   echo "$HTTPS_PROXY"
    ```
 
 ### TLS/SSL Errors
@@ -292,21 +291,12 @@ Error: Failed to connect through proxy
 
 **Solutions:**
 
-1. **Configure proxy:**
+1. **Configure proxy:** the configuration file has no proxy settings. The client uses the
+   environment variables, which the service must see too:
 
-   ```toml
-   [proxy]
-   https_proxy = "http://proxy.example.com:8080"
-   no_proxy = "localhost,127.0.0.1,.internal.example.com"
-   ```
-
-2. **With authentication:**
-
-   ```toml
-   [proxy]
-   https_proxy = "http://proxy.example.com:8080"
-   proxy_username = "user"
-   proxy_password_source = "env:PROXY_PASSWORD"
+   ```bash
+   export HTTPS_PROXY="http://proxy.example.com:8080"
+   export NO_PROXY="localhost,127.0.0.1,.internal.example.com"
    ```
 
 3. **Test proxy connection:**
@@ -445,8 +435,6 @@ Error: Failed to generate CSR
 
    ```toml
    [certificate.key]
-   # Try software provider first
-   provider = "software"
    algorithm = "ecdsa-p256"
    ```
 
@@ -483,9 +471,8 @@ Error: Failed to parse certificate from server response
 
 1. **Enable verbose logging:**
 
-   ```toml
-   [logging]
-   level = "debug"
+   ```powershell
+   est-autoenroll-service --console --config <file>
    ```
 
 2. **Check server response:**
@@ -532,15 +519,7 @@ Multiple certificates with same subject in store
 
 **Solutions:**
 
-1. **Enable archiving:**
-
-   ```toml
-   [storage]
-   archive_old = true
-   archive_path = "C:\\ProgramData\\EST\\archive"
-   ```
-
-2. **Manual cleanup:**
+1. **Manual cleanup:** the service leaves old certificates in the store
 
    ```powershell
    # View duplicates
@@ -565,8 +544,7 @@ Certificate approaching expiration but not renewing
    ```toml
    [renewal]
    enabled = true
-   threshold_days = 30
-   check_interval_hours = 6
+   threshold_days = 30  # The service checks every hour
    ```
 
 2. **Check current certificate expiration:**
@@ -599,12 +577,8 @@ Error: Re-enrollment failed: 401 Unauthorized
 
 **Solutions:**
 
-1. **Use auto authentication method:**
-
-   ```toml
-   [authentication]
-   method = "auto"  # Uses current cert for re-enrollment
-   ```
+1. **Check the credentials in `[authentication]`:** the service uses them for a renewal too.
+   It does not switch to the enrolled certificate.
 
 2. **Verify current certificate is valid:**
 
@@ -861,9 +835,8 @@ Get-EventLog -LogName Application -Source EST-Enrollment -Newest 10 -ErrorAction
 1. Run diagnostic scripts above
 2. Enable debug logging:
 
-   ```toml
-   [logging]
-   level = "debug"
+   ```powershell
+   est-autoenroll-service --console --config <file>
    ```
 
 3. Reproduce the issue

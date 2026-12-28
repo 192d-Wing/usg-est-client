@@ -355,16 +355,17 @@ let client = EstClient::new(config).await?;
 
 ### Channel Binding
 
-Enable TLS channel binding for challenge-password (per RFC 7030 Section 3.5):
+Mark that the CSR has a channel binding value (RFC 7030 Section 3.5):
 
 ```rust
 let config = EstClientConfig::builder()
     .server_url("https://est.example.com")?
-    .channel_binding(true)
+    .enable_channel_binding()
     .build()?;
 ```
 
-When enabled, the `tls-unique` channel binding value is included in the CSR challenge-password attribute.
+This setting only writes a reminder to the debug log. It adds nothing to the CSR: your program
+must put the value in the challenge-password attribute.
 
 ---
 
@@ -481,7 +482,7 @@ let config = EstClientConfig::builder()
     })
     .trust_explicit(vec![ca_pem])
     .timeout(Duration::from_secs(60))
-    .channel_binding(true)
+    .enable_channel_binding()
     .build()?;
 
 let client = EstClient::new(config).await?;

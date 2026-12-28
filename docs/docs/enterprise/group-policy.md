@@ -194,8 +194,6 @@ dns = ["${COMPUTERNAME}.${USERDNSDOMAIN}", "${COMPUTERNAME}"]
 
 [certificate.key]
 algorithm = "ecdsa-p256"
-provider = "cng"
-non_exportable = true
 
 [certificate.extensions]
 key_usage = ["digital_signature", "key_encipherment"]
@@ -204,18 +202,10 @@ extended_key_usage = ["client_auth"]
 [renewal]
 enabled = true
 threshold_days = 45
-check_interval_hours = 6
 
 [storage]
 windows_store = "LocalMachine\\My"
 friendly_name = "EST Machine Certificate"
-
-[logging]
-level = "info"
-windows_event_log = true
-
-[service]
-start_type = "automatic"
 ```
 
 #### **Step 2: Copy to SYSVOL**

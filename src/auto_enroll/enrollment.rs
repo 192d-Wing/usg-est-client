@@ -24,7 +24,7 @@ use der::{Decode, Encode};
 /// Returns `true` if:
 /// - No certificate exists in the configured store
 /// - The existing certificate has expired
-/// - The existing certificate needs renewal
+/// - The existing certificate needs renewal and `renewal.enabled` is set
 #[cfg(all(windows, feature = "windows"))]
 pub async fn needs_enrollment(config: &AutoEnrollConfig) -> Result<bool> {
     // Get machine identity
@@ -58,11 +58,11 @@ pub async fn needs_enrollment(config: &AutoEnrollConfig) -> Result<bool> {
                 }
                 ExpirationStatus::NeedsRenewal { days_remaining } => {
                     tracing::info!(
-                        "Certificate expires in {} days (threshold: {} days), enrollment needed",
+                        "Certificate expires in {} days (threshold: {} days)",
                         days_remaining,
                         renewal_threshold_days
                     );
-                    Ok(true)
+                    Ok(config.renewal.enabled)
                 }
                 ExpirationStatus::Valid { days_remaining } => {
                     tracing::info!("Certificate is valid, expires in {} days", days_remaining);
@@ -88,6 +88,8 @@ pub async fn needs_enrollment(config: &AutoEnrollConfig) -> Result<bool> {
 /// 6. Saves the private key (temporary workaround until CNG integration)
 #[cfg(all(windows, feature = "windows"))]
 pub async fn perform_enrollment(config: &AutoEnrollConfig) -> Result<()> {
+    // A caller can skip validation; a setting that is ignored would go unnoticed.
+    config.validate()?;
     tracing::info!("Starting certificate enrollment");
 
     // 1. Get machine identity
@@ -146,7 +148,7 @@ pub async fn perform_enrollment(config: &AutoEnrollConfig) -> Result<()> {
                 crate::auto_enroll::config::KeyUsage::KeyAgreement => {
                     csr_builder = csr_builder.key_usage_key_agreement();
                 }
-                _ => {} // Other key usages not yet supported by CsrBuilder
+                _ => {} // refused by AutoEnrollConfig::validate
             }
         }
 
@@ -158,7 +160,7 @@ pub async fn perform_enrollment(config: &AutoEnrollConfig) -> Result<()> {
                 crate::auto_enroll::config::ExtendedKeyUsage::ServerAuth => {
                     csr_builder = csr_builder.extended_key_usage_server_auth();
                 }
-                _ => {} // Other EKUs not yet supported by CsrBuilder
+                _ => {} // refused by AutoEnrollConfig::validate
             }
         }
     }
@@ -314,11 +316,11 @@ pub async fn check_renewal(config: &AutoEnrollConfig) -> Result<bool> {
 /// 2. Retrieves the existing certificate
 /// 3. Builds a new CSR with a fresh key pair (security best practice)
 /// 4. Submits the re-enrollment request to the EST server
-/// 5. Archives the old certificate (if configured)
-/// 6. Imports the renewed certificate
-/// 7. Saves the new private key
+/// 5. Imports the renewed certificate
+/// 6. Saves the new private key
 #[cfg(all(windows, feature = "windows"))]
 pub async fn perform_renewal(config: &AutoEnrollConfig) -> Result<()> {
+    config.validate()?;
     tracing::info!("Starting certificate renewal");
 
     // 1. Validate machine identity is available (fails early otherwise).
@@ -477,14 +479,7 @@ pub async fn perform_renewal(config: &AutoEnrollConfig) -> Result<()> {
         }
     };
 
-    // 7. Archive old certificate if configured
-    if config.storage.archive_old {
-        tracing::info!("Archiving old certificate");
-        // Windows cert store typically handles this automatically
-        // Old certificates remain in store but marked as superseded
-    }
-
-    // 8. Import new certificate to store
+    // 7. Import new certificate to store
     let friendly_name = config.storage.friendly_name.as_ref().map(|s| s.as_str());
 
     let thumbprint = store.import_certificate(&new_cert_der, friendly_name)?;

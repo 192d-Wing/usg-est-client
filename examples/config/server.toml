@@ -3,7 +3,8 @@
 # Web server certificate with multiple SANs and TPM key protection
 #
 # This configuration is for servers that require TLS certificates
-# with multiple DNS names and IP addresses.
+# with multiple DNS names and IP addresses. It needs the Windows service: est-enroll requests
+# only the DNS names and does not use the TPM.
 
 [server]
 # Configure via environment variable EST_SERVER_URL or set directly below
@@ -13,13 +14,13 @@ timeout_seconds = 180
 
 [trust]
 mode = "explicit"
-ca_bundle_path = "/etc/est/ca-bundle.pem"
+ca_bundle_path = "C:\\ProgramData\\Department of War\\EST\\ca-bundle.pem"
 
 [authentication]
-# Use existing certificate for authentication (re-enrollment)
+# TLS client certificate, for the first enrollment and for each renewal
 method = "client_cert"
-cert_path = "/etc/est/current-cert.pem"
-key_path = "/etc/est/current-key.pem"
+cert_path = "C:\\ProgramData\\Department of War\\EST\\client-cert.pem"
+key_path = "C:\\ProgramData\\Department of War\\EST\\client-key.pem"
 
 [certificate]
 common_name = "webserver.example.com"
@@ -45,13 +46,6 @@ ip = ["10.0.1.100", "192.168.1.100"]
 # RSA 2048 for broader compatibility
 algorithm = "rsa-2048"
 
-# Use TPM for hardware key protection (if available)
-provider = "tpm"
-non_exportable = true
-
-# Request TPM attestation (server must support this)
-attestation = true
-
 [certificate.extensions]
 key_usage = ["digital_signature", "key_encipherment"]
 extended_key_usage = ["server_auth", "client_auth"]
@@ -60,19 +54,10 @@ extended_key_usage = ["server_auth", "client_auth"]
 enabled = true
 # Servers should renew earlier to avoid service disruption
 threshold_days = 60
-check_interval_hours = 12
-max_retries = 10
-retry_delay_minutes = 60
 
 [storage]
-cert_path = "/etc/ssl/certs/webserver.pem"
-key_path = "/etc/ssl/private/webserver.key"
-chain_path = "/etc/ssl/certs/webserver-chain.pem"
-archive_old = true
-
-[logging]
-level = "info"
-path = "/var/log/est/server-enrollment.log"
-json_format = true
-max_size_mb = 50
-max_files = 10
+windows_store = "LocalMachine\\My"
+friendly_name = "Web Server Certificate"
+# Keep the private key in the TPM. Without a TPM, enrollment fails: remove the line to use
+# the software key store of Windows.
+cng_provider = "Microsoft Platform Crypto Provider"

@@ -332,9 +332,6 @@ url = "https://est.example.com"
 # Request timeout in seconds (default: 60)
 timeout_seconds = 60
 
-# Enable TLS channel binding per RFC 7030 Section 3.5
-# channel_binding = true
-
 [trust]
 # Trust verification mode: "webpki", "explicit", "bootstrap", or "insecure"
 # - webpki: Use Mozilla's root CA store (default)
@@ -352,7 +349,7 @@ ca_bundle_path = "/etc/est/ca-bundle.pem"
 # bootstrap_fingerprint = "sha256:AB:CD:EF:..."
 
 [authentication]
-# Authentication method: "none", "http_basic", "client_cert", or "auto"
+# Authentication method: "none", "http_basic" or "client_cert"
 method = "http_basic"
 
 # Username for HTTP Basic authentication
@@ -362,12 +359,7 @@ username = "${COMPUTERNAME}"
 # Password source: "credential_manager", "env:VAR_NAME", or "file:/path"
 password_source = "env:EST_PASSWORD"
 
-# For client_cert method:
-# Windows certificate store (e.g., "LocalMachine\\My")
-# cert_store = "LocalMachine\\My"
-# cert_thumbprint = "auto"
-
-# Or file paths:
+# For client_cert method (PEM files):
 # cert_path = "/path/to/client.pem"
 # key_path = "/path/to/client.key"
 
@@ -391,47 +383,24 @@ dns = ["${COMPUTERNAME}.${USERDNSDOMAIN}", "${COMPUTERNAME}"]
 # IP addresses
 # ip = ["192.168.1.100"]
 
-# Automatically detect and include local IP addresses
-include_ip = false
-
 [certificate.key]
 # Key algorithm: "ecdsa-p256", "ecdsa-p384", "rsa-2048", "rsa-3072", "rsa-4096"
 # Used by the Windows service only: est-enroll ignores it and makes ECDSA P-384 keys.
 algorithm = "ecdsa-p256"
 
-# Key provider: "software", "cng" (Windows), "tpm", "pkcs11"
-provider = "software"
-
-# Mark private key as non-exportable (Windows CNG/TPM)
-non_exportable = true
-
-# Enable TPM key attestation
-# attestation = false
-
 [certificate.extensions]
-# Key usage flags
+# Key usage: "digital_signature", "key_encipherment", "key_agreement"
 key_usage = ["digital_signature", "key_encipherment"]
 
-# Extended key usage
-# Available: "server_auth", "client_auth", "code_signing",
-#            "email_protection", "time_stamping", "ocsp_signing", "smart_card_logon"
+# Extended key usage: "server_auth", "client_auth"
 extended_key_usage = ["client_auth"]
 
 [renewal]
 # Enable automatic renewal
 enabled = true
 
-# Days before expiration to trigger renewal
+# Days before expiration to trigger renewal. The Windows service checks every hour.
 threshold_days = 30
-
-# Hours between certificate expiration checks
-check_interval_hours = 6
-
-# Maximum renewal retry attempts
-max_retries = 5
-
-# Minutes between retry attempts (base for exponential backoff)
-retry_delay_minutes = 30
 
 [storage]
 # Windows certificate store location
@@ -441,43 +410,8 @@ retry_delay_minutes = 30
 # Friendly name for Windows certificate store
 # friendly_name = "EST Machine Certificate"
 
-# File paths for storing certificates (alternative to Windows store)
-cert_path = "/etc/est/machine.pem"
-key_path = "/etc/est/machine.key"
-# chain_path = "/etc/est/chain.pem"
-
-# Archive old certificates instead of deleting
-archive_old = false
-
-[logging]
-# Log level: "debug", "info", "warn", "error"
-level = "info"
-
-# Log file path
-# path = "/var/log/est/est-enroll.log"
-
-# Enable Windows Event Log integration
-windows_event_log = false
-
-# Enable JSON formatted logging
-json_format = false
-
-# Log rotation settings
-# max_size_mb = 10
-# max_files = 5
-
-[service]
-# Windows Service start type: "automatic", "delayed", "manual", "disabled"
-start_type = "automatic"
-
-# Service account (Windows)
-# run_as = "LocalSystem"
-
-# Service dependencies
-# dependencies = ["Tcpip", "Dnscache"]
-
-# Health check HTTP port (optional)
-# health_check_port = 8080
+# CNG provider for the private key. This one keeps it in the TPM.
+# cng_provider = "Microsoft Platform Crypto Provider"
 "#;
 
     let path = path.as_ref();
@@ -805,7 +739,7 @@ url = "https://est.example.com"
             .with_expand_variables(false)
             .load_from_str(&content);
 
-        assert!(config.is_ok());
+        config.unwrap().validate().unwrap();
     }
 
     #[test]

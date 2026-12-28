@@ -387,6 +387,16 @@ async fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 // Command Implementations
 // ============================================================================
 
+/// Say that the key will not be where the configuration asks for it.
+fn warn_cng_provider(config: &usg_est_client::auto_enroll::AutoEnrollConfig) {
+    if config.storage.cng_provider.is_some() {
+        eprintln!(
+            "Warning: est-enroll ignores storage.cng_provider and makes the key in software. \
+             Only the Windows service uses it."
+        );
+    }
+}
+
 async fn cmd_enroll(
     cli: &Cli,
     force: bool,
@@ -451,6 +461,8 @@ async fn cmd_enroll(
 
     // Validate configuration
     config.validate()?;
+
+    warn_cng_provider(&config);
 
     println!("Starting certificate enrollment...");
     println!("  Server: {}", config.server.url);
@@ -552,6 +564,8 @@ async fn cmd_renew(
     }
 
     config.validate()?;
+
+    warn_cng_provider(&config);
 
     println!("Starting certificate renewal...");
     println!("  Server: {}", config.server.url);

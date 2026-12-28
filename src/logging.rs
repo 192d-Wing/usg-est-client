@@ -73,17 +73,8 @@
 //!
 //! # Configuration
 //!
-//! Logging can be configured via the auto-enrollment configuration file
-//! or programmatically:
-//!
-//! ```toml
-//! [logging]
-//! level = "info"
-//! path = "C:\\ProgramData\\Department of War\\EST\\logs\\est.log"
-//! json_format = false
-//! max_size_mb = 10
-//! max_files = 5
-//! ```
+//! Configure logging in your program. The auto-enrollment configuration file cannot set a log
+//! file, format or rotation.
 //!
 //! # Example
 //!

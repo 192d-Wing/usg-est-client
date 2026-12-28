@@ -300,6 +300,37 @@ server that redirects.
 - Release: `cosign` moves from version 2 to 3. The release keeps publishing `.sig`
   and `.pem` files, so the verification steps in the README stay the same.
 
+- **BREAKING:** `AutoEnrollConfig::validate` refuses settings that neither the Windows
+  service nor `est-enroll` carries out. Until now they were ignored without a message: with
+  `provider = "tpm"`, for example, the private key was not in the TPM. **Check
+  the file with `est-enroll config validate` of version 3.0.0 before you upgrade the
+  service**, or the service stops enrolling and renewing. Earlier versions of `est-enroll`
+  do not find these settings. Files that `est-enroll config init` wrote until now are
+  refused too. The error names each setting. Refused are:
+  - `server`: `channel_binding = true`. The request never had a channel binding value.
+  - `trust`: `ca_bundle_path` without `mode = "explicit"`, which trusted the public CAs, and
+    `bootstrap_fingerprint` without `mode = "bootstrap"`
+  - `authentication`: `method = "auto"`, which sent no credentials, `cert_store` and
+    `cert_thumbprint`, credentials that the method does not use, and an unknown
+    `password_source`
+  - `certificate`: empty or non-ASCII names in `san`, which stopped the service,
+    `san.include_ip`, `key.provider = "tpm"` or `"pkcs11"`,
+    `key.non_exportable = false`, `key.attestation`, a `key_usage` other than
+    `digital_signature`, `key_encipherment` and `key_agreement`, and an
+    `extended_key_usage` other than `client_auth` and `server_auth`
+  - `renewal`: `check_interval_hours` other than 1, `max_retries` and
+    `retry_delay_minutes`. The service checks every hour.
+  - `storage`: `cert_path`, `key_path`, `chain_path` and `archive_old`
+  - `logging`: a `level` other than `info`, `windows_event_log = false`, `path`, `json_format`, `max_size_mb` and
+    `max_files`
+  - `service`: a `start_type` other than `automatic`, `run_as`, `dependencies` and
+    `health_check_port`
+- **BREAKING:** `RenewalConfig::max_retries` and `retry_delay_minutes` of the configuration
+  file are `Option<u32>`, `LoggingConfig::windows_event_log` is `Option<bool>`, and the default of `check_interval_hours` is 1.
+- `AutoEnrollConfig::to_est_client_config` returns an error if the authentication method
+  has no credentials or the password is empty. Until now it built a client that sent none.
+- `storage.cng_provider` can be read on every platform. Only the Windows service uses it.
+
 ### Removed
 
 - **BREAKING:** OCSP in `RevocationChecker`. It never gave an answer, because it could
@@ -339,6 +370,14 @@ server that redirects.
     never had an effect.
 - `examples/autoenroll-config.toml` used an old format and could not be loaded. It is
   rewritten, no longer shows a password in the file, and the same test checks it.
+- `HsmCsrBuilder::build_with_provider`, which the Windows service uses, left the extended
+  key usages out of the request and returned an error for an email address in the SANs.
+  Both are now in the request.
+- With `renewal.enabled = false`, the Windows service still renewed the certificate. It now
+  requests a new one only if there is none or it has expired.
+- The Windows service writes events to the Windows Event Log from the level `info` up only.
+- Errors about the configuration file no longer quote the line or the value of
+  `password_source`, which can hold a password.
 
 ## [2.2.0] - 2026-07-27
 

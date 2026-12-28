@@ -13,24 +13,16 @@ url = "${EST_SERVER_URL:https://est.contoso.com}"
 ca_label = "workstations"
 timeout_seconds = 120
 
-# Enable TLS channel binding for enhanced security
-channel_binding = true
-
 [trust]
 mode = "explicit"
 ca_bundle_path = "C:\\ProgramData\\Department of War\\EST\\contoso-ca.pem"
 
 [authentication]
-# Use client certificate for re-enrollment (initial enrollment uses HTTP Basic)
-method = "auto"
-
-# For initial enrollment
+# The service uses this method for the first enrollment and for each renewal
+method = "http_basic"
 username = "${COMPUTERNAME}$"
+# Windows Credential Manager, with the server URL as the target name
 password_source = "credential_manager"
-
-# For re-enrollment, use the existing certificate
-cert_store = "LocalMachine\\My"
-cert_thumbprint = "auto"
 
 [certificate]
 common_name = "${COMPUTERNAME}.${USERDNSDOMAIN}"
@@ -46,8 +38,6 @@ dns = [
     "${COMPUTERNAME}.contoso.com",
     "${COMPUTERNAME}",
 ]
-# Automatically include local IP addresses
-include_ip = true
 
 [certificate.key]
 # Used by the Windows service only: est-enroll ignores it and makes ECDSA P-384 keys.
@@ -57,28 +47,14 @@ non_exportable = true
 
 [certificate.extensions]
 key_usage = ["digital_signature", "key_encipherment"]
-extended_key_usage = ["client_auth", "smart_card_logon"]
+extended_key_usage = ["client_auth"]
 
 [renewal]
 enabled = true
+# The service checks every hour
 threshold_days = 45
-check_interval_hours = 4
-max_retries = 10
-retry_delay_minutes = 15
 
 [storage]
 # Store in Windows certificate store
 windows_store = "LocalMachine\\My"
 friendly_name = "Contoso Workstation Certificate"
-archive_old = true
-
-[logging]
-level = "info"
-path = "C:\\ProgramData\\Department of War\\EST\\logs\\est-enroll.log"
-windows_event_log = true
-max_size_mb = 10
-max_files = 5
-
-[service]
-start_type = "automatic"
-dependencies = ["Tcpip", "Dnscache"]

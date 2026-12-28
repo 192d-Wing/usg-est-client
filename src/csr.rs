@@ -1168,6 +1168,11 @@ mod hsm_csr {
                 extensions.push(key_usage_ext);
             }
 
+            // Add ExtendedKeyUsage extension if present
+            if !self.params.extended_key_usages.is_empty() {
+                extensions.push(self.build_extended_key_usage_extension()?);
+            }
+
             // Create attributes list
             let mut attributes = Vec::new();
             if !extensions.is_empty() {
@@ -1267,6 +1272,11 @@ mod hsm_csr {
                             EstError::operational(format!("Invalid IP address: {}", e))
                         })?)
                     }
+                    SanType::Rfc822Name(email) => {
+                        let ia5_str = der::asn1::Ia5String::new(email.as_ref())
+                            .map_err(|e| EstError::operational(format!("Invalid email: {}", e)))?;
+                        GeneralName::Rfc822Name(ia5_str)
+                    }
                     SanType::URI(uri) => {
                         let ia5_str = der::asn1::Ia5String::new(uri.as_ref())
                             .map_err(|e| EstError::operational(format!("Invalid URI: {}", e)))?;
@@ -1294,6 +1304,40 @@ mod hsm_csr {
                 extn_value: OctetString::new(san_der).map_err(|e| {
                     EstError::operational(format!("Failed to create OctetString: {}", e))
                 })?,
+            })
+        }
+
+        /// Build ExtendedKeyUsage extension (RFC 5280 Section 4.2.1.12).
+        fn build_extended_key_usage_extension(&self) -> Result<Extension> {
+            use const_oid::db::rfc5280::{
+                ID_CE_EXT_KEY_USAGE, ID_KP_CLIENT_AUTH, ID_KP_SERVER_AUTH,
+            };
+            use der::Encode;
+            use der::asn1::OctetString;
+            use x509_cert::ext::pkix::ExtendedKeyUsage;
+
+            let mut usages = Vec::new();
+            for usage in &self.params.extended_key_usages {
+                let oid = match usage {
+                    ExtendedKeyUsagePurpose::ClientAuth => ID_KP_CLIENT_AUTH,
+                    ExtendedKeyUsagePurpose::ServerAuth => ID_KP_SERVER_AUTH,
+                    _ => return Err(EstError::csr("Unsupported extended key usage")),
+                };
+                if !usages.contains(&oid) {
+                    usages.push(oid);
+                }
+            }
+
+            let der = ExtendedKeyUsage(usages)
+                .to_der()
+                .and_then(OctetString::new)
+                .map_err(|e| {
+                    EstError::csr(format!("Failed to encode extended key usage: {}", e))
+                })?;
+            Ok(Extension {
+                extn_id: ID_CE_EXT_KEY_USAGE,
+                critical: false,
+                extn_value: der,
             })
         }
 
@@ -1885,6 +1929,57 @@ mod hsm_tests {
             .expect("Failed to build CSR with all fields");
 
         assert!(!csr_der.is_empty());
+    }
+
+    /// Every setting that the Windows service passes on must be in the request.
+    #[cfg(feature = "hsm")]
+    #[tokio::test]
+    async fn test_build_with_provider_requests_all_extensions() {
+        use crate::hsm::{KeyAlgorithm, KeyProvider, SoftwareKeyProvider};
+        use der::{Decode, Encode};
+        use x509_cert::ext::pkix::name::GeneralName;
+        use x509_cert::ext::pkix::{ExtendedKeyUsage, SubjectAltName};
+
+        let provider = SoftwareKeyProvider::new();
+        let key = provider
+            .generate_key_pair(KeyAlgorithm::EcdsaP384, None)
+            .await
+            .unwrap();
+        let der = HsmCsrBuilder::new()
+            .common_name("server01.example.mil")
+            .san_dns("server01.example.mil")
+            .san_email("admin@example.mil")
+            .san_uri("https://example.mil/device/1")
+            .key_usage_digital_signature()
+            .extended_key_usage_client_auth()
+            .extended_key_usage_server_auth()
+            .extended_key_usage_client_auth()
+            .build_with_provider(&provider, &key)
+            .await
+            .unwrap();
+
+        let request = x509_cert::request::CertReq::from_der(&der).unwrap();
+        let attribute = request.info.attributes.iter().next().unwrap();
+        let value = attribute.values.iter().next().unwrap().to_der().unwrap();
+        let extensions = Vec::<x509_cert::ext::Extension>::from_der(&value).unwrap();
+        let find = |oid| {
+            let mut found = extensions.iter().filter(|e| e.extn_id == oid);
+            let extension = found.next().unwrap();
+            assert!(found.next().is_none());
+            extension.extn_value.as_bytes()
+        };
+
+        use const_oid::db::rfc5280;
+        let usages = ExtendedKeyUsage::from_der(find(rfc5280::ID_CE_EXT_KEY_USAGE)).unwrap();
+        assert_eq!(
+            usages.0,
+            [rfc5280::ID_KP_CLIENT_AUTH, rfc5280::ID_KP_SERVER_AUTH]
+        );
+        let names = SubjectAltName::from_der(find(rfc5280::ID_CE_SUBJECT_ALT_NAME)).unwrap();
+        assert_eq!(names.0.len(), 3);
+        assert!(names.0.iter().any(
+            |name| matches!(name, GeneralName::Rfc822Name(email) if email.as_str() == "admin@example.mil")
+        ));
     }
 
     #[tokio::test]

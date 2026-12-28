@@ -45,7 +45,6 @@ dns = ["${COMPUTERNAME}.${USERDNSDOMAIN}", "${COMPUTERNAME}"]
 [certificate.key]
 # Used by the Windows service only: est-enroll ignores it and makes ECDSA P-384 keys.
 algorithm = "ecdsa-p256"
-provider = "software"
 
 [certificate.extensions]
 key_usage = ["digital_signature", "key_encipherment"]
@@ -55,16 +54,5 @@ extended_key_usage = ["client_auth"]
 # Enable automatic renewal
 enabled = true
 
-# Renew 30 days before expiration
+# Renew 30 days before expiration. The Windows service checks every hour.
 threshold_days = 30
-
-# Check every 6 hours
-check_interval_hours = 6
-
-[storage]
-# Store certificate in PEM files
-cert_path = "/etc/est/machine.pem"
-key_path = "/etc/est/machine.key"
-
-[logging]
-level = "info"
