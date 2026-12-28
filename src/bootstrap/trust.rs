@@ -319,6 +319,12 @@ mod tests {
         assert!(usable_candidates(&[], now).is_err());
     }
 
+    /// A person who takes a second to answer. The callback is synchronous.
+    fn slow_yes(_: &[u8; 32]) -> bool {
+        std::thread::sleep(Duration::from_secs(1));
+        true
+    }
+
     #[tokio::test]
     async fn answers_count_only_within_the_window() {
         let minute = Duration::from_secs(60);
@@ -334,10 +340,7 @@ mod tests {
         assert!(err.to_string().contains("window has ended"), "{err}");
 
         // Not ready
-        let config = bootstrap(Duration::from_millis(100), |_| {
-            std::thread::sleep(Duration::from_secs(1));
-            true
-        });
+        let config = bootstrap(Duration::from_millis(100), slow_yes);
         let start = Instant::now();
         let err = ask(&config, fingerprints).await.unwrap_err();
         assert!(err.to_string().contains("window has ended"), "{err}");

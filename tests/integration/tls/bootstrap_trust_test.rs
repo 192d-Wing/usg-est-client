@@ -669,6 +669,11 @@ async fn ended_window_opens_no_connection() {
     trap.assert_unused();
 }
 
+/// Blocks this thread on purpose: a slow server, a slow answer, or a busy client.
+fn block_until(end: Instant) {
+    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+}
+
 /// The server, or the person who is asked, takes longer than the window.
 #[tokio::test]
 async fn late_response_or_answer_is_refused() {
@@ -678,7 +683,7 @@ async fn late_response_or_answer_is_refused() {
         let (identity, list) = (root.issue("127.0.0.1"), list.clone());
         let server = EstTlsServer::start(move |_| {
             if slow_server {
-                std::thread::sleep(WINDOW + Duration::from_millis(200));
+                block_until(Instant::now() + WINDOW + Duration::from_millis(200));
             }
             Reply {
                 identity: identity.clone(),
@@ -710,15 +715,12 @@ async fn answer_that_is_read_after_the_window_is_refused() {
     let root = Ca::new("Root");
     let identity = root.issue("127.0.0.1");
     let server = server(identity.clone(), identity, &[&root]);
-    let sleep_until = |end: Instant| {
-        std::thread::sleep(end.saturating_duration_since(Instant::now()));
-    };
     let end = Instant::now() + WINDOW + Duration::from_millis(100);
     let asked = Arc::new(tokio::sync::Notify::new());
     let answer = asked.clone();
     let verify = move |_: &[u8; 32]| {
         answer.notify_one();
-        sleep_until(end);
+        block_until(end);
         true
     };
     let builder = with_secrets(&server.url(), false).0;
@@ -727,7 +729,7 @@ async fn answer_that_is_read_after_the_window_is_refused() {
     // Both run on this thread, so the client looks at nothing until long after the answer
     let block = async {
         asked.notified().await;
-        sleep_until(end + Duration::from_millis(500));
+        block_until(end + Duration::from_millis(500));
     };
     let both = async { tokio::join!(client, block) };
     let result = tokio::time::timeout(WINDOW * 5, both).await;
