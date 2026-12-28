@@ -337,6 +337,8 @@ server that redirects.
   - `dod-hardened.toml` has only settings that the Windows service uses, and lists what it
     does not configure. The removed sections, such as `[fips]`, `[security]` and `[dod]`,
     never had an effect.
+- `examples/autoenroll-config.toml` used an old format and could not be loaded. It is
+  rewritten, no longer shows a password in the file, and the same test checks it.
 
 ## [2.2.0] - 2026-07-27
 

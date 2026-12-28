@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 U.S. Federal Government (in countries where recognized)
 
-//! Every file in `examples/config` must load the way `est-enroll` and the Windows service
+//! Every configuration file in `examples` must load the way `est-enroll` and the Windows service
 //! load it: parsed without unknown settings, variables expanded, validated.
 
 #![cfg(feature = "auto-enroll")]
@@ -11,26 +11,40 @@ use usg_est_client::auto_enroll::{
     AuthMethod, AutoEnrollConfig, ConfigLoader, ExtendedKeyUsage, KeyAlgorithm, KeyUsage, TrustMode,
 };
 
-fn directory() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/config")
+fn examples() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples")
 }
 
 fn load(name: &str) -> AutoEnrollConfig {
     ConfigLoader::new()
-        .with_path(directory().join(name))
+        .with_path(examples().join(name))
         .load()
         .unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
+/// The `.toml` files in `examples` and `examples/config`, relative to `examples`.
+fn example_configs() -> Vec<String> {
+    let mut names = Vec::new();
+    for prefix in ["", "config/"] {
+        for entry in std::fs::read_dir(examples().join(prefix)).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if name.ends_with(".toml") {
+                names.push(format!("{prefix}{name}"));
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 #[test]
 fn every_example_config_loads() {
-    let mut names: Vec<String> = std::fs::read_dir(directory())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.ends_with(".toml"))
-        .collect();
-    names.sort();
-    for expected in ["dod-hardened.toml", "kiosk.toml"] {
+    let names = example_configs();
+    for expected in [
+        "autoenroll-config.toml",
+        "config/dod-hardened.toml",
+        "config/kiosk.toml",
+    ] {
         assert!(names.iter().any(|name| name == expected), "{names:?}");
     }
     for name in names {
@@ -41,8 +55,24 @@ fn every_example_config_loads() {
 }
 
 #[test]
+fn walk_through_config_keeps_its_settings() {
+    let config = load("autoenroll-config.toml");
+
+    assert_eq!(config.trust.mode, TrustMode::Explicit);
+    assert_eq!(config.authentication.method, AuthMethod::HttpBasic);
+    assert_eq!(
+        config.authentication.password_source.as_deref(),
+        Some("credential_manager:est-enrollment")
+    );
+    let key = config.certificate.key.unwrap();
+    assert_eq!(key.algorithm, KeyAlgorithm::EcdsaP384);
+    let san = config.certificate.san.unwrap();
+    assert_eq!((san.dns.len(), san.ip.len()), (2, 1));
+}
+
+#[test]
 fn hardened_config_keeps_its_settings() {
-    let config = load("dod-hardened.toml");
+    let config = load("config/dod-hardened.toml");
 
     assert_eq!(config.trust.mode, TrustMode::Explicit);
     assert!(config.trust.ca_bundle_path.is_some());
@@ -73,5 +103,5 @@ fn hardened_config_keeps_its_settings() {
 
 #[test]
 fn kiosk_config_uses_the_mozilla_roots() {
-    assert_eq!(load("kiosk.toml").trust.mode, TrustMode::WebPki);
+    assert_eq!(load("config/kiosk.toml").trust.mode, TrustMode::WebPki);
 }
