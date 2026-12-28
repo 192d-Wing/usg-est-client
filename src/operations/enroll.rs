@@ -199,19 +199,19 @@ fn verify_rsa_sha256(
     signature: &[u8],
 ) -> Result<bool> {
     use der::Encode;
-    use rsa::RsaPublicKey;
+    use rsa::PublicKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::signature::Verifier;
     use sha2::{Digest, Sha256};
 
-    // Encode SPKI to DER and parse as RsaPublicKey
+    // Encode SPKI to DER and parse as PublicKey
     use pkcs8::DecodePublicKey;
 
     let spki_der = spki
         .to_der()
         .map_err(|e| EstError::csr(format!("Failed to encode SPKI: {}", e)))?;
 
-    let public_key = RsaPublicKey::from_public_key_der(&spki_der)
+    let public_key = PublicKey::from_public_key_der(&spki_der)
         .map_err(|e| EstError::csr(format!("Failed to parse RSA public key: {}", e)))?;
 
     // Create verifying key
@@ -241,7 +241,7 @@ fn verify_rsa_sha384(
 ) -> Result<bool> {
     use der::Encode;
     use pkcs8::DecodePublicKey;
-    use rsa::RsaPublicKey;
+    use rsa::PublicKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::signature::Verifier;
     use sha2::{Digest, Sha384};
@@ -250,7 +250,7 @@ fn verify_rsa_sha384(
         .to_der()
         .map_err(|e| EstError::csr(format!("Failed to encode SPKI: {}", e)))?;
 
-    let public_key = RsaPublicKey::from_public_key_der(&spki_der)
+    let public_key = PublicKey::from_public_key_der(&spki_der)
         .map_err(|e| EstError::csr(format!("Failed to parse RSA public key: {}", e)))?;
 
     let verifying_key = VerifyingKey::<Sha384>::new(public_key);
@@ -276,7 +276,7 @@ fn verify_rsa_sha512(
 ) -> Result<bool> {
     use der::Encode;
     use pkcs8::DecodePublicKey;
-    use rsa::RsaPublicKey;
+    use rsa::PublicKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::signature::Verifier;
     use sha2::{Digest, Sha512};
@@ -285,7 +285,7 @@ fn verify_rsa_sha512(
         .to_der()
         .map_err(|e| EstError::csr(format!("Failed to encode SPKI: {}", e)))?;
 
-    let public_key = RsaPublicKey::from_public_key_der(&spki_der)
+    let public_key = PublicKey::from_public_key_der(&spki_der)
         .map_err(|e| EstError::csr(format!("Failed to parse RSA public key: {}", e)))?;
 
     let verifying_key = VerifyingKey::<Sha512>::new(public_key);

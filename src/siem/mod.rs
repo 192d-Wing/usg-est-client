@@ -162,6 +162,8 @@
 //! - **APSC-DV-000050**: Application must produce audit records
 //! - **APSC-DV-002520**: Application must protect audit information from modification
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 pub mod cef;
 pub mod leef;
 pub mod syslog;
@@ -170,3 +172,88 @@ pub mod syslog;
 pub use cef::{CefEvent, CefSeverity};
 pub use leef::{LeefEvent, LeefSeverity};
 pub use syslog::{Facility, Severity, SyslogClient, SyslogConfig, SyslogMessage};
+
+/// Format `instant` in UTC, with a precision given by `format`.
+///
+/// Returns `None` if the instant cannot be represented (outside the years -9999
+/// to 9999), so that a wrong system clock never stops the application.
+fn format_utc(
+    instant: SystemTime,
+    format: &(impl time::formatting::Formattable + ?Sized),
+) -> Option<String> {
+    let nanos = match instant.duration_since(UNIX_EPOCH) {
+        Ok(after) => i128::try_from(after.as_nanos()).ok()?,
+        Err(before) => i128::try_from(before.duration().as_nanos())
+            .ok()?
+            .checked_neg()?,
+    };
+    time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()?
+        .format(format)
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Seconds and nanoseconds since the epoch with the syslog and LEEF timestamps.
+    /// The expected text was made by chrono 0.4, which this crate used before.
+    const TIMESTAMPS: [(u64, u32, &str, &str); 6] = [
+        (0, 0, "1970-01-01T00:00:00.000Z", "1970-01-01 00:00:00.000"),
+        (
+            951_782_399,
+            999_999_999,
+            "2000-02-28T23:59:59.999Z",
+            "2000-02-28 23:59:59.999",
+        ),
+        (
+            1_709_164_800,
+            1_000_000,
+            "2024-02-29T00:00:00.001Z",
+            "2024-02-29 00:00:00.001",
+        ),
+        (
+            1_767_225_599,
+            999_999,
+            "2025-12-31T23:59:59.000Z",
+            "2025-12-31 23:59:59.000",
+        ),
+        (
+            1_798_410_896,
+            70_500_000,
+            "2026-12-27T22:34:56.070Z",
+            "2026-12-27 22:34:56.070",
+        ),
+        (
+            253_402_300_799,
+            999_999_999,
+            "9999-12-31T23:59:59.999Z",
+            "9999-12-31 23:59:59.999",
+        ),
+    ];
+
+    #[test]
+    fn timestamps_are_byte_equal_to_chrono() {
+        for (secs, nanos, syslog, leef) in TIMESTAMPS {
+            let instant = UNIX_EPOCH + Duration::new(secs, nanos);
+            assert_eq!(syslog::format_rfc3339_timestamp(instant), syslog);
+            assert_eq!(leef::format_dev_time(instant).as_deref(), Some(leef));
+        }
+
+        let before_epoch = UNIX_EPOCH - Duration::new(1, 500_000);
+        assert_eq!(
+            syslog::format_rfc3339_timestamp(before_epoch),
+            "1969-12-31T23:59:58.999Z"
+        );
+    }
+
+    #[test]
+    fn unrepresentable_instant_does_not_panic() {
+        // One second after the year 9999.
+        let instant = UNIX_EPOCH + Duration::from_secs(253_402_300_800);
+        assert_eq!(syslog::format_rfc3339_timestamp(instant), "-");
+        assert_eq!(leef::format_dev_time(instant), None);
+    }
+}

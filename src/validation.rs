@@ -971,7 +971,7 @@ impl CertificateValidator {
 
         // Decode the RSA public key (PKCS#1 format inside the SPKI)
         use rsa::pkcs1::DecodeRsaPublicKey;
-        let public_key = rsa::RsaPublicKey::from_pkcs1_der(public_key_bytes)
+        let public_key = rsa::PublicKey::from_pkcs1_der(public_key_bytes)
             .map_err(|e| EstError::operational(format!("Failed to parse RSA public key: {}", e)))?;
 
         let sig = RsaSignature::try_from(signature)

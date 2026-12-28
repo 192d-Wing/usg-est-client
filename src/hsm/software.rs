@@ -301,22 +301,24 @@ impl KeyProvider for SoftwareKeyProvider {
                 Ok(signature.to_der().as_bytes().to_vec())
             }
             KeyAlgorithm::Rsa { .. } => {
-                use rsa::RsaPrivateKey;
+                use rsa::PrivateKey;
                 use rsa::pkcs1v15::SigningKey;
                 use rsa::pkcs8::DecodePrivateKey;
                 use rsa::signature::{SignatureEncoding, Signer};
                 use sha2::Sha256;
 
                 // Parse PKCS#8 DER into RSA private key
-                let private_key = RsaPrivateKey::from_pkcs8_der(&pkcs8_der).map_err(|e| {
+                let private_key = PrivateKey::from_pkcs8_der(&pkcs8_der).map_err(|e| {
                     EstError::csr(format!("Failed to parse RSA private key: {}", e))
                 })?;
 
                 // Create signing key with SHA-256
                 let signing_key = SigningKey::<Sha256>::new(private_key);
 
-                // Sign the digest
-                let signature = signing_key.sign(data);
+                // Signing is blinded with the system RNG, which can fail
+                let signature = signing_key
+                    .try_sign(data)
+                    .map_err(|e| EstError::hsm(format!("RSA signing failed: {}", e)))?;
 
                 // Return signature bytes
                 Ok(signature.to_vec())
@@ -630,6 +632,37 @@ mod tests {
         verifying_key
             .verify(message, &signature)
             .expect("signature must verify over the raw message (no double-hash)");
+    }
+
+    /// Known answer: PKCS#1 v1.5 signatures are deterministic, so ours must be
+    /// byte-equal to the one OpenSSL made with the same (test-only) key.
+    #[tokio::test]
+    async fn test_sign_rsa_matches_openssl() {
+        let key_pair =
+            KeyPair::from_pem(include_str!("../../tests/fixtures/rsa2048-key.pem")).unwrap();
+        let metadata = KeyMetadata {
+            label: None,
+            can_sign: true,
+            extractable: true,
+            attributes: HashMap::new(),
+        };
+        let provider = SoftwareKeyProvider::new();
+        // rcgen cannot generate RSA keys here, so put the key into the store.
+        provider
+            .keys
+            .write()
+            .unwrap()
+            .insert(vec![1], (key_pair, metadata.clone()));
+        let handle = KeyHandle::new(vec![1], KeyAlgorithm::Rsa { bits: 2048 }, metadata);
+
+        let signature = provider
+            .sign(&handle, b"to-be-signed CertificationRequestInfo bytes")
+            .await
+            .unwrap();
+        assert_eq!(
+            signature,
+            include_bytes!("../../tests/fixtures/rsa2048-sha256.sig")
+        );
     }
 
     #[tokio::test]

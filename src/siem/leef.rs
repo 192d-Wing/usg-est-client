@@ -12,6 +12,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::time::SystemTime;
 
 /// LEEF severity levels (mapped to QRadar severity)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -164,6 +165,15 @@ pub mod attributes {
     pub const REASON: &str = "reason"; // Reason for outcome
 }
 
+/// Format the `devTime` field in UTC, matching `yyyy-MM-dd HH:mm:ss.SSS`
+pub(super) fn format_dev_time(instant: SystemTime) -> Option<String> {
+    const FORMAT: &[time::format_description::BorrowedFormatItem<'_>] = time::macros::format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:3]"
+    );
+
+    super::format_utc(instant, FORMAT)
+}
+
 /// Helper to create LEEF event from EST audit event
 pub fn from_est_event(
     event_id: &str,
@@ -182,13 +192,12 @@ pub fn from_est_event(
         .with_attribute(attributes::CAT, category)
         .with_attribute(attributes::SEV, (severity as u8).to_string());
 
-    // Add timestamp
-    let timestamp = chrono::Utc::now()
-        .format("%Y-%m-%d %H:%M:%S%.3f")
-        .to_string();
-    event = event
-        .with_attribute(attributes::DEV_TIME, timestamp)
-        .with_attribute(attributes::DEV_TIME_FORMAT, "yyyy-MM-dd HH:mm:ss.SSS");
+    // Add timestamp. If the clock cannot be represented, leave both fields out.
+    if let Some(timestamp) = format_dev_time(SystemTime::now()) {
+        event = event
+            .with_attribute(attributes::DEV_TIME, timestamp)
+            .with_attribute(attributes::DEV_TIME_FORMAT, "yyyy-MM-dd HH:mm:ss.SSS");
+    }
 
     // Add all details as attributes
     for (k, v) in details {
