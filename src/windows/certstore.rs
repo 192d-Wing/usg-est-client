@@ -142,6 +142,8 @@ pub struct StoredCertificate {
     pub not_after: String,
     /// Whether the certificate has an associated private key.
     pub has_private_key: bool,
+    /// The name of the key container, if there is an associated private key.
+    pub key_container: Option<String>,
     /// Friendly name (display name) if set.
     pub friendly_name: Option<String>,
     /// The raw DER-encoded certificate bytes.
@@ -934,6 +936,45 @@ impl CertStore {
         }
     }
 
+    /// The name of the key container of this certificate.
+    ///
+    /// # Safety
+    ///
+    /// `context` must be a valid certificate context.
+    #[cfg(windows)]
+    unsafe fn key_container(context: *const CERT_CONTEXT) -> Option<String> {
+        let mut size = 0u32;
+        // SAFETY: the caller gives a valid context. Without a buffer, only the size is written.
+        unsafe {
+            CertGetCertificateContextProperty(context, CERT_KEY_PROV_INFO_PROP_ID, None, &mut size)
+        }
+        .ok()?;
+        if (size as usize) < std::mem::size_of::<CRYPT_KEY_PROV_INFO>() {
+            return None;
+        }
+        // u64, for the alignment of the structure and its pointers
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        // SAFETY: the buffer has at least `size` bytes.
+        unsafe {
+            CertGetCertificateContextProperty(
+                context,
+                CERT_KEY_PROV_INFO_PROP_ID,
+                Some(buffer.as_mut_ptr().cast()),
+                &mut size,
+            )
+        }
+        .ok()?;
+        // SAFETY: Windows wrote the structure to the aligned buffer. Its strings end with a null
+        // character and are in the buffer too, which lives until the end of this function.
+        unsafe {
+            let info = &*buffer.as_ptr().cast::<CRYPT_KEY_PROV_INFO>();
+            if info.pwszContainerName.is_null() {
+                return None;
+            }
+            info.pwszContainerName.to_string().ok()
+        }
+    }
+
     /// Extract certificate information from a CERT_CONTEXT.
     #[cfg(windows)]
     fn extract_cert_info(&self, context: *const CERT_CONTEXT) -> Option<StoredCertificate> {
@@ -998,6 +1039,8 @@ impl CertStore {
                 }
             };
 
+            let key_container = Self::key_container(context);
+
             // Get subject and issuer (simplified - real impl would decode the cert)
             let _cert_info = &*ctx.pCertInfo;
 
@@ -1008,7 +1051,8 @@ impl CertStore {
                 serial_number: "(serial)".to_string(),
                 not_before: "(not_before)".to_string(),
                 not_after: "(not_after)".to_string(),
-                has_private_key: false, // Would check CERT_KEY_PROV_INFO_PROP_ID
+                has_private_key: key_container.is_some(),
+                key_container,
                 friendly_name: None,
                 der_bytes,
             })
@@ -1160,6 +1204,7 @@ mod tests {
             not_before: "2024-01-01".to_string(),
             not_after: "2025-01-01".to_string(),
             has_private_key: false,
+            key_container: None,
             friendly_name: None,
             der_bytes: vec![],
         };

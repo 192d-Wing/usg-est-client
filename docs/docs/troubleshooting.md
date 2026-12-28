@@ -584,7 +584,8 @@ Error: Re-enrollment failed: 401 Unauthorized
 **Solutions:**
 
 1. **Check the credentials in `[authentication]`:** the service uses them for a renewal too.
-   It does not switch to the enrolled certificate.
+   It does not switch to the enrolled certificate. If the EST server
+   refuses them for `/simplereenroll`, the service tries `/simpleenroll`.
 
 2. **Verify current certificate is valid:**
 

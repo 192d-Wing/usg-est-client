@@ -893,6 +893,8 @@ mod hsm_csr {
     /// ```
     pub struct HsmCsrBuilder {
         params: CertificateParams,
+        /// Subject and SAN extension of the certificate to renew.
+        renewed: Option<(Name, Option<Extension>)>,
     }
 
     impl Default for HsmCsrBuilder {
@@ -906,7 +908,23 @@ mod hsm_csr {
         pub fn new() -> Self {
             Self {
                 params: CertificateParams::default(),
+                renewed: None,
             }
+        }
+
+        /// Request the subject and the subject alternative names of this certificate, as RFC
+        /// 7030 Section 4.2.2 requires for `/simplereenroll`.
+        ///
+        /// They replace the subject and names that are set in this builder.
+        pub fn renewal_of(mut self, certificate: &x509_cert::Certificate) -> Self {
+            let certificate = certificate.tbs_certificate();
+            let names = certificate
+                .extensions()
+                .into_iter()
+                .flatten()
+                .find(|ext| ext.extn_id == const_oid::db::rfc5280::ID_CE_SUBJECT_ALT_NAME);
+            self.renewed = Some((certificate.subject().clone(), names.cloned()));
+            self
         }
 
         /// Set the Common Name (CN) for the subject.
@@ -1074,6 +1092,12 @@ mod hsm_csr {
             provider: &SoftwareKeyProvider,
             key_handle: &KeyHandle,
         ) -> Result<Vec<u8>> {
+            if self.renewed.is_some() {
+                return Err(EstError::csr(
+                    "A request from renewal_of needs build_with_provider",
+                ));
+            }
+
             // Get the rcgen KeyPair from the provider
             let key_pair = provider.get_rcgen_key_pair(key_handle)?;
 
@@ -1150,17 +1174,19 @@ mod hsm_csr {
             // Get the key algorithm for hash selection
             let key_algorithm = key_handle.algorithm();
 
-            // Convert rcgen DistinguishedName to x509_cert Name
-            let subject = self.build_subject_name()?;
-
             // Build extensions and attributes
             let mut extensions = Vec::new();
 
-            // Add Subject Alternative Names if present
-            if !self.params.subject_alt_names.is_empty() {
-                let san_ext = self.build_san_extension()?;
-                extensions.push(san_ext);
-            }
+            // Subject and Subject Alternative Names
+            let subject = if let Some((subject, names)) = &self.renewed {
+                extensions.extend(names.clone());
+                subject.clone()
+            } else {
+                if !self.params.subject_alt_names.is_empty() {
+                    extensions.push(self.build_san_extension()?);
+                }
+                self.build_subject_name()?
+            };
 
             // Add KeyUsage extension if present
             if !self.params.key_usages.is_empty() {

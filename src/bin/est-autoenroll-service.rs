@@ -51,7 +51,7 @@
 //!    - TLS configuration (CA verification, optional client cert)
 //!    - FIPS-compliant cryptographic operations
 //!
-//! 5. **Enrollment Submission**: Calls `client.simple_enroll(csr_der)` to submit CSR
+//! 5. **Enrollment Submission**: Calls `client.simple_enroll_v2(csr_der)` to submit CSR
 //!    - Sends CSR via HTTPS POST to `/simpleenroll` endpoint
 //!    - Handles enrollment response (Issued or Pending)
 //!
@@ -69,7 +69,7 @@
 //!
 //! - **Network Errors**: EST server unreachable or TLS handshake failures
 //! - **Authentication Errors**: Invalid credentials or unauthorized access
-//! - **Pending Enrollment**: EST server defers enrollment decision (retry required)
+//! - **Pending Enrollment**: EST server defers enrollment decision, which the service does not support
 //! - **Storage Errors**: Certificate store access denied or disk write failures
 //!
 //! ## Example Configuration
@@ -110,25 +110,24 @@
 //! ## Renewal Steps
 //!
 //! 1. **Certificate Retrieval**: Finds existing certificate in Windows Certificate Store
-//!    - Searches by subject Common Name
-//!    - Verifies certificate is still present and accessible
+//!    - Only those that the service installed for `certificate.common_name`, by their key
+//!    - The newest one that has not expired
 //!
-//! 2. **Identity Extraction**: Parses existing certificate to extract subject information
-//!    - Maintains same Common Name for certificate continuity
-//!    - Preserves organizational identity (O, OU, etc.)
+//! 2. **Check of the Issuer**: A certificate from another CA than that of the EST server is not
+//!    renewed. The service requests a new one through `/simpleenroll`. It does the same if the server refuses the
+//!    renewal
 //!
-//! 3. **New CSR Generation**: Creates fresh CSR with same identity but NEW key pair
-//!    - **Security Best Practice**: Always generate new key pair for renewal
-//!    - Uses same subject DN, SANs, and extensions as original
-//!    - Configurable from current configuration settings
+//! 3. **New CSR Generation**: Creates a CSR with a new key pair
+//!    - Subject and SANs of the existing certificate
+//!    - Key algorithm and usages from the configuration
 //!
-//! 4. **EST Re-enrollment**: Submits CSR using `client.simple_reenroll(csr_der)`
+//! 4. **EST Re-enrollment**: Submits CSR using `client.simple_reenroll_v2(csr_der)`
 //!    - Authenticates with the method in `[authentication]`, as at enrollment
 //!    - Sends to `/simplereenroll` endpoint (RFC 7030 §4.2.2)
 //!
 //! 5. **Response Handling**: Processes renewal response
 //!    - **Issued**: New certificate ready immediately
-//!    - **Pending**: Manual approval required, retry after delay
+//!    - **Pending**: Not supported: the next check sends a new request with a new key
 //!
 //! 6. **New Certificate Import**: Imports renewed certificate to Windows store
 //!    - Maintains same friendly name and store location
@@ -149,9 +148,9 @@
 //! ## Error Handling
 //!
 //! - **Certificate Not Found**: No existing certificate in store
-//! - **Expired Certificate**: Existing cert already expired (may require re-enrollment)
-//! - **Authentication Failure**: EST server rejects existing certificate
-//! - **Pending Renewal**: Manual approval required, service will retry
+//! - **Expired Certificate**: Not renewed: the service enrolls again
+//! - **Authentication Failure**: EST server rejects the credentials for `/simpleenroll` too
+//! - **Pending Renewal**: Manual approval required, service sends a new request with a new key
 //!
 //! ## Example Renewal Configuration
 //!

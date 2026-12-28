@@ -61,6 +61,8 @@ mod config;
 mod enrollment;
 mod expand;
 mod loader;
+#[cfg(any(all(windows, feature = "windows"), all(test, feature = "hsm")))]
+mod request;
 
 pub use config::*;
 pub use enrollment::{check_renewal, needs_enrollment, perform_enrollment, perform_renewal};

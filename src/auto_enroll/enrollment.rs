@@ -7,498 +7,166 @@
 //! automatic certificate management via EST.
 
 #[cfg(all(windows, feature = "windows"))]
+use super::request::{
+    Step, Stored, current_certificate, key_label, next_step, renewable, request_certificate,
+};
+#[cfg(all(windows, feature = "windows"))]
 use crate::auto_enroll::config::AutoEnrollConfig;
 #[cfg(all(windows, feature = "windows"))]
 use crate::error::{EstError, Result};
 #[cfg(all(windows, feature = "windows"))]
-use crate::hsm::{KeyAlgorithm, KeyProvider};
+use crate::hsm::{KeyAlgorithm, KeyHandle, KeyProvider};
 #[cfg(all(windows, feature = "windows"))]
 use crate::windows::cng::CngKeyProvider;
 #[cfg(all(windows, feature = "windows"))]
 use crate::windows::{CertStore, MachineIdentity};
 #[cfg(all(windows, feature = "windows"))]
-use der::{Decode, Encode};
-
-/// Check if initial enrollment is needed.
-///
-/// Returns `true` if:
-/// - No certificate exists in the configured store
-/// - The existing certificate has expired
-/// - The existing certificate needs renewal and `renewal.enabled` is set
+use der::Encode;
 #[cfg(all(windows, feature = "windows"))]
-pub async fn needs_enrollment(config: &AutoEnrollConfig) -> Result<bool> {
-    // Get machine identity
-    let identity = MachineIdentity::current()?;
-    tracing::debug!("Machine: {}", identity.computer_name);
+use x509_cert::Certificate;
 
-    // Check for existing certificate
-    let store_path = config
-        .storage
-        .windows_store
-        .as_ref()
-        .map(|s| s.as_str())
-        .unwrap_or("LocalMachine\\My");
-
-    let store = CertStore::open_path(store_path)?;
-
-    // Look for a certificate matching our subject
-    let cn = &config.certificate.common_name;
-
-    match store.find_by_subject(cn)? {
-        Some(cert) => {
-            tracing::info!("Found existing certificate: {}", cert.subject);
-
-            // Check expiration and renewal threshold
-            let renewal_threshold_days = config.renewal.threshold_days;
-
-            match check_certificate_expiration(&cert.der_bytes, renewal_threshold_days)? {
-                ExpirationStatus::Expired => {
-                    tracing::warn!("Certificate has expired, enrollment needed");
-                    Ok(true)
-                }
-                ExpirationStatus::NeedsRenewal { days_remaining } => {
-                    tracing::info!(
-                        "Certificate expires in {} days (threshold: {} days)",
-                        days_remaining,
-                        renewal_threshold_days
-                    );
-                    Ok(config.renewal.enabled)
-                }
-                ExpirationStatus::Valid { days_remaining } => {
-                    tracing::info!("Certificate is valid, expires in {} days", days_remaining);
-                    Ok(false)
-                }
-            }
-        }
-        None => {
-            tracing::info!("No existing certificate found, enrollment needed");
-            Ok(true)
-        }
-    }
+/// The configured certificate store, and the certificate of this machine in it.
+#[cfg(all(windows, feature = "windows"))]
+fn open_store(config: &AutoEnrollConfig) -> Result<(CertStore, Option<Certificate>)> {
+    let path = config.storage.windows_store.as_deref();
+    let store = CertStore::open_path(path.unwrap_or("LocalMachine\\My"))?;
+    let stored = store.list_certificates()?;
+    let current = current_certificate(
+        stored.iter().map(|stored| Stored {
+            der: &stored.der_bytes,
+            key_container: stored.key_container.as_deref(),
+        }),
+        &config.certificate.common_name,
+        std::time::SystemTime::now(),
+    );
+    Ok((store, current))
 }
 
-/// Perform certificate enrollment.
+#[cfg(all(windows, feature = "windows"))]
+fn step(config: &AutoEnrollConfig) -> Result<Step> {
+    let (_, current) = open_store(config)?;
+    let now = std::time::SystemTime::now();
+    Ok(next_step(current.as_ref(), &config.renewal, now))
+}
+
+/// Check if a new certificate is needed.
 ///
-/// This function:
-/// 1. Gets machine identity
-/// 2. Builds a CSR with configured subject and extensions
-/// 3. Generates a new key pair
-/// 4. Submits the enrollment request to the EST server
-/// 5. Imports the issued certificate to the Windows store
-/// 6. Saves the private key (temporary workaround until CNG integration)
+/// Returns `true` if the configured store has no certificate that this service installed for the
+/// common name, or it has expired. For a certificate that is due, see [`check_renewal`].
+#[cfg(all(windows, feature = "windows"))]
+pub async fn needs_enrollment(config: &AutoEnrollConfig) -> Result<bool> {
+    Ok(step(config)? == Step::Enroll)
+}
+
+/// Check if the existing certificate is to be renewed.
+///
+/// Returns `true` if it has not expired, is within the renewal threshold, and
+/// `renewal.enabled` is set.
+#[cfg(all(windows, feature = "windows"))]
+pub async fn check_renewal(config: &AutoEnrollConfig) -> Result<bool> {
+    Ok(step(config)? == Step::Renew)
+}
+
+/// Request a new certificate with `/simpleenroll`, for a new key and the subject and names in
+/// the configuration.
+///
+/// The certificate goes to the Windows store, and the key stays in its CNG container.
 #[cfg(all(windows, feature = "windows"))]
 pub async fn perform_enrollment(config: &AutoEnrollConfig) -> Result<()> {
+    obtain(config, false).await
+}
+
+/// Renew the existing certificate with `/simplereenroll`, for a new key and the subject and
+/// names of the certificate (RFC 7030 Section 4.2.2).
+///
+/// If another CA than that of the EST server issued it, or the server refuses the renewal, this
+/// requests a new certificate as [`perform_enrollment`] does.
+#[cfg(all(windows, feature = "windows"))]
+pub async fn perform_renewal(config: &AutoEnrollConfig) -> Result<()> {
+    obtain(config, true).await
+}
+
+#[cfg(all(windows, feature = "windows"))]
+async fn obtain(config: &AutoEnrollConfig, is_renewal: bool) -> Result<()> {
     // A caller can skip validation; a setting that is ignored would go unnoticed.
     config.validate()?;
-    tracing::info!("Starting certificate enrollment");
-
-    // 1. Get machine identity
     let identity = MachineIdentity::current()?;
     tracing::debug!("Machine: {}", identity.computer_name);
 
-    // 2. Build CSR with machine identity
-    let cn = &config.certificate.common_name;
-    tracing::info!("Building CSR for CN: {}", cn);
+    let name = &config.certificate.common_name;
+    let (store, current) = open_store(config)?;
+    let client = crate::EstClient::new(config.to_est_client_config()?).await?;
+    let renewed = if is_renewal {
+        let current = current.ok_or_else(|| {
+            EstError::operational(format!(
+                "No existing certificate found for renewal (CN: {name})"
+            ))
+        })?;
+        renewable(&client, current).await?
+    } else {
+        None
+    };
 
-    let mut csr_builder = crate::csr::HsmCsrBuilder::new().common_name(cn);
-
-    // Add organization details if configured
-    if let Some(ref org) = config.certificate.organization {
-        csr_builder = csr_builder.organization(org);
-    }
-    if let Some(ref ou) = config.certificate.organizational_unit {
-        csr_builder = csr_builder.organizational_unit(ou);
-    }
-    if let Some(ref country) = config.certificate.country {
-        csr_builder = csr_builder.country(country);
-    }
-    if let Some(ref state) = config.certificate.state {
-        csr_builder = csr_builder.state(state);
-    }
-    if let Some(ref locality) = config.certificate.locality {
-        csr_builder = csr_builder.locality(locality);
-    }
-
-    // Add SANs if configured
-    if let Some(ref san) = config.certificate.san {
-        for dns in &san.dns {
-            csr_builder = csr_builder.san_dns(dns);
-        }
-        for ip in &san.ip {
-            csr_builder = csr_builder.san_ip(*ip);
-        }
-        for email in &san.email {
-            csr_builder = csr_builder.san_email(email);
-        }
-        for uri in &san.uri {
-            csr_builder = csr_builder.san_uri(uri);
-        }
-    }
-
-    // Add key usage extensions if configured
-    if let Some(ref extensions) = config.certificate.extensions {
-        for usage in &extensions.key_usage {
-            match usage {
-                crate::auto_enroll::config::KeyUsage::DigitalSignature => {
-                    csr_builder = csr_builder.key_usage_digital_signature();
-                }
-                crate::auto_enroll::config::KeyUsage::KeyEncipherment => {
-                    csr_builder = csr_builder.key_usage_key_encipherment();
-                }
-                crate::auto_enroll::config::KeyUsage::KeyAgreement => {
-                    csr_builder = csr_builder.key_usage_key_agreement();
-                }
-                _ => {} // refused by AutoEnrollConfig::validate
-            }
-        }
-
-        for eku in &extensions.extended_key_usage {
-            match eku {
-                crate::auto_enroll::config::ExtendedKeyUsage::ClientAuth => {
-                    csr_builder = csr_builder.extended_key_usage_client_auth();
-                }
-                crate::auto_enroll::config::ExtendedKeyUsage::ServerAuth => {
-                    csr_builder = csr_builder.extended_key_usage_server_auth();
-                }
-                _ => {} // refused by AutoEnrollConfig::validate
-            }
-        }
-    }
-
-    // 3. Generate CNG key pair and build CSR
+    // Generate a new CNG key pair, for a renewal too
     let key_algorithm = map_key_algorithm(config);
-
-    // Create CNG provider with configured storage provider
-    let cng_provider_name = config
-        .storage
-        .cng_provider
-        .as_ref()
-        .map(|s| s.as_str())
-        .unwrap_or(crate::windows::cng::providers::SOFTWARE);
-
-    let cng_provider = CngKeyProvider::with_provider(cng_provider_name)?;
+    let provider_name = config.storage.cng_provider.as_deref();
+    let provider_name = provider_name.unwrap_or(crate::windows::cng::providers::SOFTWARE);
+    let provider = CngKeyProvider::with_provider(provider_name)?;
     tracing::info!(
         "Generating {} key pair in CNG provider: {}",
         key_algorithm.as_str(),
-        cng_provider_name
+        provider_name
     );
-
-    // Generate key pair in CNG
-    let label = format!(
-        "{}-{}",
-        cn,
-        time::OffsetDateTime::now_utc().unix_timestamp()
-    );
-    let key_handle = cng_provider
+    let label = key_label(name, is_renewal);
+    let key = provider
         .generate_key_pair(key_algorithm, Some(&label))
         .await?;
     tracing::debug!("Generated CNG key pair with label: {}", label);
 
-    // Build CSR using CNG-backed key
-    let csr_der = csr_builder
-        .build_with_provider(&cng_provider, &key_handle)
-        .await?;
-    tracing::debug!("Generated CSR ({} bytes)", csr_der.len());
+    let result = install(config, &client, &store, &provider, &key, renewed.as_ref()).await;
+    if result.is_err()
+        && let Err(e) = provider.delete_key(&key).await
+    {
+        tracing::warn!("Failed to delete the unused key {label}: {e}");
+    }
+    result
+}
 
-    // 4. Create EST client and submit enrollment
-    let est_config = config.to_est_client_config()?;
-    let client = crate::EstClient::new(est_config).await?;
+/// Request a certificate for this key and put it in the store with the key.
+#[cfg(all(windows, feature = "windows"))]
+async fn install(
+    config: &AutoEnrollConfig,
+    client: &crate::EstClient,
+    store: &CertStore,
+    provider: &CngKeyProvider,
+    key: &KeyHandle,
+    renewed: Option<&Certificate>,
+) -> Result<()> {
+    let certificate = request_certificate(client, config, provider, key, renewed).await?;
+    tracing::info!("Certificate issued successfully");
+    let certificate = certificate.to_der().map_err(|e| {
+        EstError::operational(format!("Failed to encode issued certificate: {}", e))
+    })?;
+    let container_name = CngKeyProvider::get_container_name(key)?;
+    let provider_name = CngKeyProvider::get_provider_name(key)?;
 
-    tracing::info!("Submitting enrollment request to EST server");
-    let response = client.simple_enroll(&csr_der).await?;
-
-    // 5. Handle enrollment response
-    let cert_der = match response {
-        crate::types::EnrollmentResponse::Issued { certificate } => {
-            tracing::info!("Certificate issued successfully");
-            certificate.to_der().map_err(|e| {
-                EstError::operational(format!("Failed to encode issued certificate: {}", e))
-            })?
-        }
-        crate::types::EnrollmentResponse::Pending { retry_after } => {
-            return Err(EstError::operational(format!(
-                "Enrollment pending approval (retry after: {:?})",
-                retry_after
-            )));
-        }
-    };
-
-    // 6. Import certificate to Windows certificate store
-    let store_path = config
-        .storage
-        .windows_store
-        .as_ref()
-        .map(|s| s.as_str())
-        .unwrap_or("LocalMachine\\My");
-
-    let store = CertStore::open_path(store_path)?;
-
-    let friendly_name = config.storage.friendly_name.as_ref().map(|s| s.as_str());
-
-    let thumbprint = store.import_certificate(&cert_der, friendly_name)?;
+    let thumbprint =
+        store.import_certificate(&certificate, config.storage.friendly_name.as_deref())?;
     tracing::info!(
         "Imported certificate to store with thumbprint: {}",
         thumbprint
     );
-
-    // Associate CNG private key with certificate
-    let container_name = CngKeyProvider::get_container_name(&key_handle)?;
-    let provider_name = CngKeyProvider::get_provider_name(&key_handle)?;
-
-    store.associate_cng_key(&thumbprint, &container_name, &provider_name)?;
+    if let Err(e) = store.associate_cng_key(&thumbprint, &container_name, &provider_name) {
+        // Without its key, it is of no use to anyone.
+        if !store.delete_certificate(&thumbprint).unwrap_or(false) {
+            tracing::warn!("Failed to delete the certificate {thumbprint}, which has no key");
+        }
+        return Err(e);
+    }
     tracing::info!(
         "Associated CNG key container '{}' with certificate",
         container_name
     );
-
-    tracing::info!("Enrollment complete - certificate ready for use");
-    Ok(())
-}
-
-/// Check if renewal is needed for an existing certificate.
-///
-/// Returns `true` if the certificate exists and is within the renewal threshold.
-#[cfg(all(windows, feature = "windows"))]
-pub async fn check_renewal(config: &AutoEnrollConfig) -> Result<bool> {
-    // Validate machine identity is available (fails early otherwise).
-    let _identity = MachineIdentity::current()?;
-
-    // Open certificate store
-    let store_path = config
-        .storage
-        .windows_store
-        .as_ref()
-        .map(|s| s.as_str())
-        .unwrap_or("LocalMachine\\My");
-
-    let store = CertStore::open_path(store_path)?;
-
-    // Find certificate
-    let cn = &config.certificate.common_name;
-
-    match store.find_by_subject(cn)? {
-        Some(cert) => {
-            let renewal_threshold_days = config.renewal.threshold_days;
-
-            match check_certificate_expiration(&cert.der_bytes, renewal_threshold_days)? {
-                ExpirationStatus::Expired => {
-                    tracing::warn!("Certificate has expired, renewal required");
-                    Ok(true)
-                }
-                ExpirationStatus::NeedsRenewal { days_remaining } => {
-                    tracing::info!(
-                        "Certificate needs renewal (expires in {} days, threshold: {} days)",
-                        days_remaining,
-                        renewal_threshold_days
-                    );
-                    Ok(true)
-                }
-                ExpirationStatus::Valid { days_remaining } => {
-                    tracing::debug!(
-                        "Certificate still valid, {} days until renewal threshold",
-                        days_remaining
-                    );
-                    Ok(false)
-                }
-            }
-        }
-        None => {
-            tracing::warn!("No certificate found for renewal check");
-            Ok(false)
-        }
-    }
-}
-
-/// Perform certificate renewal.
-///
-/// This function:
-/// 1. Gets machine identity
-/// 2. Retrieves the existing certificate
-/// 3. Builds a new CSR with a fresh key pair (security best practice)
-/// 4. Submits the re-enrollment request to the EST server
-/// 5. Imports the renewed certificate
-/// 6. Saves the new private key
-#[cfg(all(windows, feature = "windows"))]
-pub async fn perform_renewal(config: &AutoEnrollConfig) -> Result<()> {
-    config.validate()?;
-    tracing::info!("Starting certificate renewal");
-
-    // 1. Validate machine identity is available (fails early otherwise).
-    let _identity = MachineIdentity::current()?;
-
-    // 2. Get existing certificate from store
-    let store_path = config
-        .storage
-        .windows_store
-        .as_ref()
-        .map(|s| s.as_str())
-        .unwrap_or("LocalMachine\\My");
-
-    let store = CertStore::open_path(store_path)?;
-
-    let cn = &config.certificate.common_name;
-
-    let existing_cert = match store.find_by_subject(cn)? {
-        Some(cert) => cert,
-        None => {
-            return Err(EstError::operational(format!(
-                "No existing certificate found for renewal (CN: {})",
-                cn
-            )));
-        }
-    };
-
-    tracing::info!(
-        "Found existing certificate for renewal: {}",
-        existing_cert.subject
-    );
-
-    // 3. Build CSR with same subject as existing certificate
-    tracing::info!("Building renewal CSR for CN: {}", cn);
-
-    let mut csr_builder = crate::csr::HsmCsrBuilder::new().common_name(cn);
-
-    // Add organization details from config (maintaining same identity)
-    if let Some(ref org) = config.certificate.organization {
-        csr_builder = csr_builder.organization(org);
-    }
-    if let Some(ref ou) = config.certificate.organizational_unit {
-        csr_builder = csr_builder.organizational_unit(ou);
-    }
-    if let Some(ref country) = config.certificate.country {
-        csr_builder = csr_builder.country(country);
-    }
-    if let Some(ref state) = config.certificate.state {
-        csr_builder = csr_builder.state(state);
-    }
-    if let Some(ref locality) = config.certificate.locality {
-        csr_builder = csr_builder.locality(locality);
-    }
-
-    // Add SANs if configured
-    if let Some(ref san) = config.certificate.san {
-        for dns in &san.dns {
-            csr_builder = csr_builder.san_dns(dns);
-        }
-        for ip in &san.ip {
-            csr_builder = csr_builder.san_ip(*ip);
-        }
-        for email in &san.email {
-            csr_builder = csr_builder.san_email(email);
-        }
-        for uri in &san.uri {
-            csr_builder = csr_builder.san_uri(uri);
-        }
-    }
-
-    // Add key usage extensions if configured
-    if let Some(ref extensions) = config.certificate.extensions {
-        for usage in &extensions.key_usage {
-            match usage {
-                crate::auto_enroll::config::KeyUsage::DigitalSignature => {
-                    csr_builder = csr_builder.key_usage_digital_signature();
-                }
-                crate::auto_enroll::config::KeyUsage::KeyEncipherment => {
-                    csr_builder = csr_builder.key_usage_key_encipherment();
-                }
-                crate::auto_enroll::config::KeyUsage::KeyAgreement => {
-                    csr_builder = csr_builder.key_usage_key_agreement();
-                }
-                _ => {}
-            }
-        }
-
-        for eku in &extensions.extended_key_usage {
-            match eku {
-                crate::auto_enroll::config::ExtendedKeyUsage::ClientAuth => {
-                    csr_builder = csr_builder.extended_key_usage_client_auth();
-                }
-                crate::auto_enroll::config::ExtendedKeyUsage::ServerAuth => {
-                    csr_builder = csr_builder.extended_key_usage_server_auth();
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // 4. Generate NEW CNG key pair and build CSR (best practice for renewal)
-    let key_algorithm = map_key_algorithm(config);
-
-    // Create CNG provider with configured storage provider
-    let cng_provider_name = config
-        .storage
-        .cng_provider
-        .as_ref()
-        .map(|s| s.as_str())
-        .unwrap_or(crate::windows::cng::providers::SOFTWARE);
-
-    let cng_provider = CngKeyProvider::with_provider(cng_provider_name)?;
-    tracing::info!(
-        "Generating {} key pair for renewal in CNG provider: {}",
-        key_algorithm.as_str(),
-        cng_provider_name
-    );
-
-    // Generate fresh key pair in CNG (security best practice for renewal)
-    let label = format!(
-        "{}-renewal-{}",
-        cn,
-        time::OffsetDateTime::now_utc().unix_timestamp()
-    );
-    let key_handle = cng_provider
-        .generate_key_pair(key_algorithm, Some(&label))
-        .await?;
-    tracing::debug!("Generated new CNG key pair with label: {}", label);
-
-    // Build CSR using CNG-backed key
-    let csr_der = csr_builder
-        .build_with_provider(&cng_provider, &key_handle)
-        .await?;
-    tracing::debug!("Generated renewal CSR ({} bytes)", csr_der.len());
-
-    // 5. Create EST client configured to use existing certificate for authentication
-    let est_config = config.to_est_client_config()?;
-    let client = crate::EstClient::new(est_config).await?;
-
-    tracing::info!("Submitting re-enrollment request to EST server");
-    let response = client.simple_reenroll(&csr_der).await?;
-
-    // 6. Handle renewal response
-    let new_cert_der = match response {
-        crate::types::EnrollmentResponse::Issued { certificate } => {
-            tracing::info!("Renewed certificate issued successfully");
-            certificate.to_der().map_err(|e| {
-                EstError::operational(format!("Failed to encode renewed certificate: {}", e))
-            })?
-        }
-        crate::types::EnrollmentResponse::Pending { retry_after } => {
-            return Err(EstError::operational(format!(
-                "Renewal pending approval (retry after: {:?})",
-                retry_after
-            )));
-        }
-    };
-
-    // 7. Import new certificate to store
-    let friendly_name = config.storage.friendly_name.as_ref().map(|s| s.as_str());
-
-    let thumbprint = store.import_certificate(&new_cert_der, friendly_name)?;
-    tracing::info!(
-        "Imported renewed certificate with thumbprint: {}",
-        thumbprint
-    );
-
-    // Associate CNG private key with renewed certificate
-    let container_name = CngKeyProvider::get_container_name(&key_handle)?;
-    let provider_name = CngKeyProvider::get_provider_name(&key_handle)?;
-
-    store.associate_cng_key(&thumbprint, &container_name, &provider_name)?;
-    tracing::info!(
-        "Associated CNG key container '{}' with renewed certificate",
-        container_name
-    );
-
-    tracing::info!("Renewal complete - renewed certificate ready for use");
     Ok(())
 }
 
@@ -523,80 +191,6 @@ fn map_key_algorithm(config: &AutoEnrollConfig) -> KeyAlgorithm {
         ConfigKeyAlgorithm::Rsa3072 => KeyAlgorithm::Rsa { bits: 3072 },
         ConfigKeyAlgorithm::Rsa4096 => KeyAlgorithm::Rsa { bits: 4096 },
     }
-}
-
-/// Status of certificate expiration check.
-#[cfg(all(windows, feature = "windows"))]
-enum ExpirationStatus {
-    /// Certificate has already expired.
-    Expired,
-    /// Certificate will expire within the renewal threshold.
-    NeedsRenewal { days_remaining: u64 },
-    /// Certificate is still valid.
-    Valid { days_remaining: u64 },
-}
-
-/// Check certificate expiration against renewal threshold.
-///
-/// Returns:
-/// - `Expired` if certificate has already expired
-/// - `NeedsRenewal` if within renewal threshold
-/// - `Valid` if still valid and not within threshold
-#[cfg(all(windows, feature = "windows"))]
-fn check_certificate_expiration(
-    cert_der: &[u8],
-    renewal_threshold_days: u32,
-) -> Result<ExpirationStatus> {
-    use std::time::{Duration, SystemTime};
-
-    // Parse certificate
-    let cert = x509_cert::Certificate::from_der(cert_der)
-        .map_err(|e| EstError::operational(format!("Failed to parse certificate: {}", e)))?;
-
-    let not_after = &cert.tbs_certificate().validity().not_after;
-
-    // Parse X.509 time to SystemTime
-    let expiry_time = parse_x509_time(not_after)?;
-
-    let now = SystemTime::now();
-
-    // Check if already expired
-    if expiry_time <= now {
-        return Ok(ExpirationStatus::Expired);
-    }
-
-    // Calculate days until expiration
-    let duration_until_expiry = expiry_time
-        .duration_since(now)
-        .map_err(|_| EstError::operational("Failed to calculate expiration time"))?;
-
-    let days_remaining = duration_until_expiry.as_secs() / (24 * 60 * 60);
-
-    // Check against renewal threshold
-    let threshold = Duration::from_secs(renewal_threshold_days as u64 * 24 * 60 * 60);
-
-    if duration_until_expiry <= threshold {
-        Ok(ExpirationStatus::NeedsRenewal { days_remaining })
-    } else {
-        Ok(ExpirationStatus::Valid { days_remaining })
-    }
-}
-
-/// Parse X.509 Time to SystemTime.
-///
-/// Supports both UtcTime and GeneralizedTime formats.
-#[cfg(all(windows, feature = "windows"))]
-fn parse_x509_time(x509_time: &x509_cert::time::Time) -> Result<std::time::SystemTime> {
-    use std::time::SystemTime;
-    use x509_cert::time::Time;
-
-    // Both UtcTime and GeneralizedTime have to_unix_duration() method
-    let duration = match x509_time {
-        Time::UtcTime(utc) => utc.to_unix_duration(),
-        Time::GeneralTime(general) => general.to_unix_duration(),
-    };
-
-    Ok(SystemTime::UNIX_EPOCH + duration)
 }
 
 // Non-Windows stubs - these return platform errors on non-Windows targets.
@@ -638,13 +232,4 @@ pub async fn perform_renewal(
     Err(crate::error::EstError::platform(
         "Certificate renewal requires Windows",
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    #[cfg(all(windows, feature = "windows"))]
-    use super::*;
-
-    // Tests would go here - moved from the binary module
-    // For now, we rely on the integration tests in the binary
 }

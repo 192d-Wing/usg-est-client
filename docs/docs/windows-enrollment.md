@@ -319,7 +319,6 @@ Replace ADCS auto-enrollment for Windows domain workstations.
 - Stores certificate in `LocalMachine\My` with friendly name
 - Enables Windows Event Log for centralized monitoring
 - Auto-renewal 45 days before expiration
-- Client certificate re-enrollment after initial HTTP Basic enrollment
 
 ### Scenario 2: Web Servers
 
@@ -490,7 +489,7 @@ The service runs as a Windows background service (or console application for deb
 
 ### Enrollment Workflow Implementation
 
-The [`perform_enrollment()`](../../src/bin/est-autoenroll-service.rs#L266) function implements the complete EST enrollment workflow:
+The [`perform_enrollment()`](../../src/auto_enroll/enrollment.rs) function implements the complete EST enrollment workflow:
 
 #### Step 1: Machine Identity Retrieval
 
@@ -537,7 +536,7 @@ let (csr_der, key_pair) = csr_builder.build()?;
 ```rust
 let est_config = config.to_est_client_config()?;
 let client = usg_est_client::EstClient::new(est_config).await?;
-let response = client.simple_enroll(&csr_der).await?;
+let response = client.simple_enroll_v2(&csr_der).await?;
 ```
 
 - Creates EST client with configured server URL and credentials
@@ -549,8 +548,8 @@ let response = client.simple_enroll(&csr_der).await?;
 
 ```rust
 let cert_der = match response {
-    EnrollmentResponse::Issued { certificate, .. } => certificate,
-    EnrollmentResponse::Pending { retry_after } => {
+    EnrollmentResultV2::Issued { certificate, .. } => certificate,
+    EnrollmentResultV2::Pending { retry_after } => {
         tracing::warn!("Enrollment is pending, retry after: {:?}", retry_after);
         return Err(EstError::operational("Enrollment pending, manual approval required"));
     }
@@ -579,66 +578,57 @@ the container with the imported certificate and never writes the key to a file.
 
 ### Renewal Workflow Implementation
 
-The [`perform_renewal()`](../../src/bin/est-autoenroll-service.rs#L479) function implements the complete EST renewal workflow:
+The [`perform_renewal()`](../../src/auto_enroll/enrollment.rs) function implements the complete EST renewal workflow:
 
 #### Step 1: Certificate Retrieval
 
-```rust
-let store = CertStore::open_path(store_path)?;
-let existing_cert = match store.find_by_subject(cn)? {
-    Some(cert) => cert,
-    None => return Err(EstError::operational("No existing certificate found")),
-};
-```
+The service looks in the configured store for the certificates that it installed for
+`certificate.common_name`. It recognizes them by the name of their key container. Of those that
+have not expired, it takes the newest. It ignores other certificates, for example from ADCS, also
+if they have the same name.
 
-- Searches Windows Certificate Store by subject Common Name
-- Verifies certificate is present and accessible
-- Returns error if certificate not found (may need re-enrollment)
+#### Step 2: Check of the Issuer
 
-#### Step 2: Identity Extraction
-
-```rust
-let existing_cert_parsed = x509_cert::Certificate::from_der(&existing_cert.certificate)?;
-let subject_cn = BootstrapClient::get_subject_cn(&existing_cert_parsed)
-    .ok_or_else(|| EstError::operational("Could not extract CN from existing certificate"))?;
-```
-
-- Parses existing certificate DER encoding
-- Extracts Common Name from subject DN
-- Maintains identity continuity (same CN in renewed certificate)
+If the `/cacerts` response of the EST server does not include the issuer of the certificate, the
+service assumes that the server cannot renew it. It logs a warning and requests a new certificate
+through `/simpleenroll`, with the names in the configuration.
 
 #### Step 3: New CSR Generation
 
-```rust
-let mut csr_builder = usg_est_client::csr::CsrBuilder::new()
-    .common_name(&subject_cn);
-// Add all configured SANs, key usage, EKU...
-let (csr_der, key_pair) = csr_builder.build()?;
-```
+- Uses a new key
+- Copies the subject and the subject alternative names from the existing certificate, as RFC 7030
+  Section 4.2.2 requires
+- Takes the key algorithm, key usages and extended key usages from the configuration
 
-**Security Best Practice**: Always generate a NEW key pair for renewal
-
-- Uses same subject DN as existing certificate
-- Applies current configuration for SANs and extensions (may differ from original)
-- Generates fresh RSA key pair (forward secrecy)
+If you change the names in `[certificate]`, a renewal keeps the old ones. The service logs a warning
+if `certificate.san` differs from the names of the certificate. To request a certificate with the
+new names, delete all certificates that the service installed on this machine: it enrolls at its
+next check.
 
 #### Step 4: EST Re-enrollment
 
 ```rust
-let client = usg_est_client::EstClient::new(est_config).await?;
-let response = client.simple_reenroll(&csr_der).await?;
+let response = client.simple_reenroll_v2(&csr_der).await?;
 ```
 
 - Uses `/simplereenroll` endpoint instead of `/simpleenroll` (RFC 7030 §4.2.2)
 - Authenticates with the method in `[authentication]`, as at enrollment
+- RFC 7030 Section 3.3.2 wants the client to show the current certificate in TLS. The service does
+  not do this yet, and some servers refuse the renewal for this reason. After a refusal (a
+  4xx status other than 408, 425 and 429, or 501), the service logs a warning and requests a new
+  certificate through `/simpleenroll`, with the names in the configuration. With wrong
+  credentials, this makes two failed logins in each check
+- After another error, the service tries the renewal again at its next check
+- A certificate that has expired is not renewed: the service enrolls again through
+  `/simpleenroll`
 - Server may apply different validation rules for re-enrollment vs initial enrollment
 
 #### Step 5: Response Processing
 
 ```rust
 let new_cert_der = match response {
-    EnrollmentResponse::Issued { certificate, .. } => certificate,
-    EnrollmentResponse::Pending { retry_after } => {
+    EnrollmentResultV2::Issued { certificate, .. } => certificate,
+    EnrollmentResultV2::Pending { retry_after } => {
         tracing::warn!("Renewal is pending, retry after: {:?}", retry_after);
         return Err(EstError::operational("Renewal pending, manual approval required"));
     }
@@ -679,7 +669,7 @@ if days_until_expiration <= threshold_days {
 
 **Configurable Settings:**
 - `renewal.threshold_days`: Days before expiration to trigger renewal (default: 30)
-- `renewal.check_interval_secs`: How often to check expiration (default: 3600 seconds = 1 hour)
+- The service checks every hour
 
 **Example**: With `threshold_days = 30`, a certificate expiring on Feb 15 will be renewed starting on Jan 16.
 
@@ -716,7 +706,7 @@ EstError::operational("Certificate store access denied")
 EstError::operational("Enrollment pending, manual approval required")
 ```
 - EST server deferred enrollment decision
-- Service will retry based on `Retry-After` header
+- The next check sends a new request with a new key, so an approval by hand has no effect
 - Manual approval may be required on server side
 
 ### Example Service Configuration
@@ -782,7 +772,13 @@ sc.exe start ESTAutoEnroll
 1. **Settings**: some settings are refused, because the service does not carry them out. See
    [Settings That Are Refused](config-reference.md#settings-that-are-refused).
 
-2. **Old certificates**: the service leaves the old certificate in the store after a renewal.
+2. **Pending requests**: if the CA approves requests by hand, the service does not get the
+   certificate. Each check sends a new request with a new key.
+
+3. **Short certificates**: if a new certificate is valid for less than `renewal.threshold_days`, the
+   service logs a warning and requests another one every hour. Reduce `threshold_days`.
+
+4. **Old certificates**: the service leaves the old certificate in the store after a renewal.
 
 ### Implementation Status
 
@@ -988,7 +984,7 @@ Expanded common_name: DESKTOP-ABC123.corp.contoso.com
 **Error: "Server returned 202 Accepted"**
 
 - Enrollment is pending manual approval on server
-- Check `Retry-After` header for when to retry
+- The service does not support this: let the CA issue without an approval by hand
 - Contact EST server administrator
 
 **Error: "Certificate parsing failed"**

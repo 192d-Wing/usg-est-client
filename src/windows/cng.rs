@@ -412,8 +412,9 @@ impl CngKeyProvider {
         }
     }
 
-    /// Generate a unique key container name.
-    fn generate_container_name(label: Option<&str>) -> String {
+    /// Generate a unique key container name. The auto-enrollment finds its certificates by this
+    /// format: see `key_time` in `auto_enroll/request.rs`.
+    pub(crate) fn generate_container_name(label: Option<&str>) -> String {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())

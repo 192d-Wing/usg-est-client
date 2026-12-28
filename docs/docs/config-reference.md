@@ -72,7 +72,7 @@ est-enroll --config /path/to/config.toml config validate
 | Section | Windows service | `est-enroll` |
 |---------|-----------------|--------------|
 | `[server]`, `[trust]`, `[authentication]` | Yes | Yes |
-| `[certificate]`, with `san` and `extensions` | Yes | For `enroll`. `renew` asks for the subject, names and usages of the current certificate |
+| `[certificate]`, with `san` and `extensions` | Yes. A renewal keeps the subject and names of the current certificate | For `enroll`. `renew` asks for the subject, names and usages of the current certificate |
 | `[certificate.key]` | Yes | No: it makes ECDSA P-384 keys |
 | `[renewal]` | Yes | `threshold_days` only |
 | `[storage]` | Yes | No: see the options below |
@@ -340,6 +340,10 @@ before 3.0.0 ignored them without a message.
 | `enabled` | boolean | No | true | Enable auto-renewal. With `false`, the service still requests a certificate if there is none or it has expired |
 | `threshold_days` | integer | No | 30 | Days before expiry to renew |
 | `check_interval_hours` | integer | No | 1 | Only 1: the service checks every hour |
+
+The service renews through `/simplereenroll`, with the subject and names of the current
+certificate. If the EST server refuses this, the service requests a new certificate. See
+[Renewal Workflow](windows-enrollment.md#renewal-workflow-implementation).
 
 ### [storage]
 

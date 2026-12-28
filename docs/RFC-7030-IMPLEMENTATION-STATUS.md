@@ -68,7 +68,8 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
   strict DER is refused
 
 #### Simple Re-enrollment
-- Certificate renewal with existing client certificate
+- Certificate renewal with existing client certificate. The Windows service does not use the
+  existing certificate in TLS (Section 3.3.2), only the method in `[authentication]`
 - Serial number tracking
 - Validity period checking
 - Automatic certificate rotation support

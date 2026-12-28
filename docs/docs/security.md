@@ -67,7 +67,8 @@ let config = EstClientConfig::builder()
 **Security considerations:**
 - Protects private key in transit (only certificate is sent)
 - Provides mutual authentication
-- Required for re-enrollment operations
+- Some servers require it for re-enrollment (RFC 7030 Section 3.3.2). The Windows service does not
+  use the enrolled certificate for this
 
 **Private Key Protection:**
 ```rust

@@ -87,6 +87,7 @@ server that redirects.
 - The bootstrap mode of `EstClient` works with a token-backed client identity
   (`client_cert_resolver`).
 - `trust.bootstrap_fingerprint` in the configuration file can start with `sha256:`.
+- `HsmCsrBuilder::renewal_of` requests the subject and names of an existing certificate.
 - `RevocationConfig::allowed_hosts`, also in the builder: the only hosts that CRLs are
   downloaded from.
 - The DoD Root CAs 3, 4, 5 and 6 are embedded (feature `dod-pki`) and are the default
@@ -340,6 +341,20 @@ server that redirects.
   algorithm. Until now it used only the common name, `organization`, `organizational_unit` and
   the DNS names, and it ignored `--san-ip`. `est-enroll renew` requests the subject, names and
   usages of the current certificate. Until now it sent only the common name.
+- **BREAKING:** The Windows service renews through `/simplereenroll`, with the subject and names
+  of the current certificate, as RFC 7030 Section 4.2.2 requires. Until now it sent every renewal
+  to `/simpleenroll`. It does not show the current certificate in TLS (Section 3.3.2).
+  - If the EST server refuses the renewal with a 4xx status other than 408, 425 and 429, or
+    with 501, the service logs a warning and uses `/simpleenroll` as before.
+  - New names in `[certificate]` need a new certificate: delete those that the service installed.
+  - A certificate from another CA, or one that has expired, is replaced through `/simpleenroll`.
+- **BREAKING:** The Windows service looks only at certificates that it installed, also with earlier
+  releases. **If a machine got its certificate in another way, the service requests one of its own
+  after the upgrade.**
+- **BREAKING:** `StoredCertificate` has the new field `key_container`, and `has_private_key` is no
+  longer always false.
+- **BREAKING:** `needs_enrollment` returns true only without a certificate or if it has expired,
+  and `check_renewal` only for one that is due while `renewal.enabled` is set.
 - `storage.cng_provider` can be read on every platform. Only the Windows service uses it.
 
 ### Removed
@@ -384,6 +399,13 @@ server that redirects.
 - `HsmCsrBuilder::build_with_provider`, which the Windows service uses, left the extended
   key usages out of the request and returned an error for an email address in the SANs.
   Both are now in the request.
+- The Windows service used the first certificate in the store whose subject contained the common
+  name. This could be one from another CA or for another name, or an old one, so that it renewed
+  again every hour.
+- The Windows service installed the first certificate of the response without a check. It must now
+  match the new key, and must not have expired or be a CA certificate.
+- The Windows service deletes the new key if the request fails, and the new certificate if it
+  cannot be connected to its key.
 - With `renewal.enabled = false`, the Windows service still renewed the certificate. It now
   requests a new one only if there is none or it has expired.
 - The Windows service writes events to the Windows Event Log from the level `info` up only.
