@@ -29,6 +29,9 @@ pub struct Reply {
     pub response: Vec<u8>,
 }
 
+/// Makes the response from the request.
+pub type Answer = Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
+
 /// What the server saw on one connection.
 #[derive(Clone, Debug, Default)]
 pub struct Connection {
@@ -57,6 +60,24 @@ impl EstTlsServer {
         listener: TcpListener,
         reply: impl Fn(usize) -> Reply + Send + 'static,
     ) -> Self {
+        Self::run(listener, move |number| {
+            let Reply { identity, response } = reply(number);
+            (identity, Arc::new(move |_: &str| response.clone()))
+        })
+    }
+
+    /// A server whose responses depend on the requests.
+    #[cfg(all(feature = "cli", unix))]
+    pub fn answer(identity: Arc<Identity>, answer: Answer) -> Self {
+        Self::run(TcpListener::bind("127.0.0.1:0").unwrap(), move |_| {
+            (identity.clone(), answer.clone())
+        })
+    }
+
+    fn run(
+        listener: TcpListener,
+        reply: impl Fn(usize) -> (Arc<Identity>, Answer) + Send + 'static,
+    ) -> Self {
         let address = listener.local_addr().unwrap();
         let connections = Arc::new(Mutex::new(Vec::new()));
         let log = connections.clone();
@@ -65,18 +86,19 @@ impl EstTlsServer {
         std::thread::spawn(move || {
             for (number, stream) in listener.incoming().enumerate() {
                 log.lock().unwrap().push(Connection::default());
-                let reply = reply(number);
-                let mut config = server_config(&reply.identity);
+                let (identity, answer) = reply(number);
+                let mut config = server_config(&identity);
                 config.session_storage = sessions.clone();
                 let log = log.clone();
                 std::thread::spawn(move || {
                     let mut seen = Connection::default();
                     let stream = receive(stream.unwrap(), config, &mut seen);
                     seen.finished = true;
+                    let request = seen.request.clone();
                     // Before the response, so that the client never has to wait for the log
                     log.lock().unwrap()[number] = seen;
                     if let Some(stream) = stream {
-                        send(stream, &reply.response);
+                        send(stream, &answer(&request));
                     }
                 });
             }
@@ -320,6 +342,29 @@ pub mod pki {
             }
         }
 
+        /// A certificate for the ECDSA P-384 key of this request that ends after `days`.
+        #[cfg(all(feature = "cli", unix))]
+        pub fn sign(&self, request: &str, days: u64) -> CertificateDer<'static> {
+            let duration = std::time::Duration::from_secs(86_400 * days + 3600);
+            self.sign_until(request, std::time::SystemTime::now() + duration)
+        }
+
+        #[cfg(all(feature = "cli", unix))]
+        pub fn sign_until(
+            &self,
+            request: &str,
+            end: std::time::SystemTime,
+        ) -> CertificateDer<'static> {
+            use x509_cert::der::Decode;
+            let der = BASE64_STANDARD.decode(request).unwrap();
+            let request = x509_cert::request::CertReq::from_der(&der).unwrap();
+            let key = request.info.public_key.subject_public_key.raw_bytes();
+            let mut params = CertificateParams::new(vec!["device.example.com".into()]).unwrap();
+            params.not_after = end.into();
+            let certificate = params.signed_by(&P384(key.to_vec()), &self.issuer);
+            certificate.unwrap().der().clone()
+        }
+
         pub fn pem(&self) -> Vec<u8> {
             pem("CERTIFICATE", &self.certificate)
         }
@@ -327,6 +372,21 @@ pub mod pki {
         pub fn fingerprint(&self) -> [u8; 32] {
             use sha2::Digest;
             sha2::Sha256::digest(&self.certificate).into()
+        }
+    }
+
+    /// The public key of a request.
+    #[cfg(all(feature = "cli", unix))]
+    struct P384(Vec<u8>);
+
+    #[cfg(all(feature = "cli", unix))]
+    impl rcgen::PublicKeyData for P384 {
+        fn der_bytes(&self) -> &[u8] {
+            &self.0
+        }
+
+        fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+            &rcgen::PKCS_ECDSA_P384_SHA384
         }
     }
 
@@ -338,12 +398,18 @@ pub mod pki {
 
     /// The Base64 body of a `/cacerts` response (RFC 7030 §4.1.3) with these certificates.
     pub fn certs_only(certificates: &[&Ca]) -> String {
+        let certificates: Vec<_> = certificates.iter().map(|ca| &ca.certificate).collect();
+        certs_only_der(&certificates)
+    }
+
+    /// The same for certificates that are not a [`Ca`].
+    pub fn certs_only_der(certificates: &[&CertificateDer<'_>]) -> String {
         const SIGNED_DATA: [u8; 11] = [6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 2];
         const DATA: [u8; 13] = [0x30, 11, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 1];
 
         let certificates: Vec<u8> = certificates
             .iter()
-            .flat_map(|ca| ca.certificate.to_vec())
+            .flat_map(|certificate| certificate.to_vec())
             .collect();
         // version 1, no digest algorithms, certificates, no signers
         let signed_data = [

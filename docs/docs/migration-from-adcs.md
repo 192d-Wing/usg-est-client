@@ -285,14 +285,14 @@ Copy-Item .\ca-bundle.pem "C:\ProgramData\EST\ca-bundle.pem"
 #### **Step 4: Validate Configuration**
 
 ```powershell
-est-enroll --validate-config
+est-enroll config validate
 ```
 
 #### **Step 5: Test Enrollment**
 
 ```powershell
-# Manual enrollment
-est-enroll --enroll --verbose
+# Manual enrollment by the service, once and with its log. Stop it with Ctrl+C
+est-autoenroll-service --console
 
 # Check certificate
 Get-ChildItem Cert:\LocalMachine\My | Where-Object {$_.FriendlyName -like "*EST*"}
@@ -362,7 +362,7 @@ foreach ($computer in $computers) {
 
     # Trigger enrollment
     Invoke-Command -ComputerName $computer.Name -ScriptBlock {
-        & "C:\Program Files\EST\est-enroll.exe" --enroll
+        Restart-Service ESTAutoEnroll
     }
 }
 ```
@@ -658,8 +658,8 @@ gpupdate /force
 certreq -machine -enroll
 
 # Disable EST service
-Stop-Service EST-Enrollment
-Set-Service EST-Enrollment -StartupType Disabled
+Stop-Service ESTAutoEnroll
+Set-Service ESTAutoEnroll -StartupType Disabled
 ```
 
 ### Group Rollback
@@ -674,8 +674,8 @@ Invoke-GPUpdate -Computer $computers -Force
 # Disable EST on affected machines
 $computers | ForEach-Object {
     Invoke-Command -ComputerName $_ -ScriptBlock {
-        Stop-Service EST-Enrollment -ErrorAction SilentlyContinue
-        Set-Service EST-Enrollment -StartupType Disabled -ErrorAction SilentlyContinue
+        Stop-Service ESTAutoEnroll -ErrorAction SilentlyContinue
+        Set-Service ESTAutoEnroll -StartupType Disabled -ErrorAction SilentlyContinue
     }
 }
 ```
@@ -730,7 +730,7 @@ $report | Where-Object {$_.DaysRemaining -lt 30} | Export-Csv "expiring-certs.cs
 
 ```powershell
 # EST enrollment events
-Get-WinEvent -LogName "Application" -FilterXPath "*[System[Provider[@Name='EST-Enrollment']]]" |
+Get-WinEvent -LogName "Application" -FilterXPath "*[System[Provider[@Name='EST Auto-Enrollment']]]" |
 Select-Object TimeCreated, Id, Message |
 Export-Csv "est-events.csv"
 ```

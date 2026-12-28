@@ -830,7 +830,7 @@ mod configuration_file {
     }
 
     /// The same with the `est-enroll` program.
-    #[cfg(feature = "cli")]
+    #[cfg(all(feature = "cli", unix))]
     #[test]
     fn est_enroll_checks_the_fingerprint() {
         let run = |arguments: &[&str]| {
@@ -846,7 +846,17 @@ mod configuration_file {
             let server = enroll_server(&root);
             let fingerprint = BootstrapClient::format_fingerprint(&configured.fingerprint());
             let path = write(&directory, &server.url(), &format!("sha256:{fingerprint}"));
-            let output = run(&["--config", path.to_str().unwrap(), "enroll"]);
+            let name = if accepted { "accepted" } else { "refused" };
+            let key = directory.path().join(format!("{name}.key"));
+            let output = run(&[
+                "--config",
+                path.to_str().unwrap(),
+                "enroll",
+                "--key-file",
+                key.to_str().unwrap(),
+                "--cert-file",
+                key.with_extension("pem").to_str().unwrap(),
+            ]);
             assert_eq!(output.status.success(), accepted, "{output:?}");
             let connections = server.connections();
             assert_eq!(connections.len(), if accepted { 3 } else { 1 });

@@ -230,7 +230,7 @@
             },
             "email": {
               "type": "array",
-              "description": "Email addresses. Used by the Windows service only",
+              "description": "Email addresses",
               "items": {
                 "type": "string"
               },
@@ -242,7 +242,7 @@
             },
             "uri": {
               "type": "array",
-              "description": "URIs. Used by the Windows service only",
+              "description": "URIs",
               "items": {
                 "type": "string"
               },

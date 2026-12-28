@@ -329,6 +329,17 @@ server that redirects.
   file are `Option<u32>`, `LoggingConfig::windows_event_log` is `Option<bool>`, and the default of `check_interval_hours` is 1.
 - `AutoEnrollConfig::to_est_client_config` returns an error if the authentication method
   has no credentials or the password is empty. Until now it built a client that sent none.
+- **BREAKING:** `est-enroll enroll` and `est-enroll renew` need the options `--key-file` and
+  `--cert-file`, and save the private key and the certificate there. Until now both were lost,
+  so the certificate could not be used. `enroll` replaces existing files only with `--force`.
+  `renew` acts only on a certificate that is due by `threshold_days`, or with `--force`, and
+  keeps the key unless `--new-key` is given. A pending request continues with the same key, and
+  an interrupted run is finished by the next one. Both commands work on Linux and macOS only. On
+  Windows they now return an error: use the service, which keeps the keys in the key store.
+- `est-enroll enroll` requests everything that the `[certificate]` section describes, except the key
+  algorithm. Until now it used only the common name, `organization`, `organizational_unit` and
+  the DNS names, and it ignored `--san-ip`. `est-enroll renew` requests the subject, names and
+  usages of the current certificate. Until now it sent only the common name.
 - `storage.cng_provider` can be read on every platform. Only the Windows service uses it.
 
 ### Removed

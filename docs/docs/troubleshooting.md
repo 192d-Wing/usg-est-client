@@ -23,13 +23,13 @@ Run these commands to quickly diagnose issues:
 
 ```bash
 # Validate configuration
-est-enroll --validate-config
+est-enroll config validate
 
 # Test connectivity
-est-enroll --test-connection
+est-enroll check
 
 # Verbose enrollment attempt
-est-enroll --enroll --verbose
+est-enroll enroll --key-file machine.key --cert-file machine.pem --verbose
 ```
 
 ### Common Quick Fixes
@@ -62,7 +62,7 @@ Error: Configuration file not found at default locations
 
    ```bash
    export EST_CONFIG_PATH=/path/to/config.toml
-   est-enroll --enroll
+   est-enroll enroll --key-file machine.key --cert-file machine.pem
    ```
 
 3. Verify file permissions:
@@ -558,13 +558,19 @@ Certificate approaching expiration but not renewing
 3. **Verify service is running:**
 
    ```powershell
-   Get-Service EST-Enrollment
+   Get-Service ESTAutoEnroll
    ```
 
 4. **Force renewal check:**
 
+   ```powershell
+   Restart-Service ESTAutoEnroll
+   ```
+
+   For files that `est-enroll` saved, on Linux and macOS:
+
    ```bash
-   est-enroll --check-renewal --verbose
+   est-enroll renew --key-file machine.key --cert-file machine.pem
    ```
 
 ### Renewal Authentication Failures
@@ -629,13 +635,13 @@ Certificate renews repeatedly or immediately after renewal
 
 ```powershell
 # Check event log
-Get-EventLog -LogName Application -Source EST-Enrollment -Newest 10
+Get-EventLog -LogName Application -Source 'EST Auto-Enrollment' -Newest 10
 
 # Check service dependencies
-sc qc EST-Enrollment
+sc qc ESTAutoEnroll
 
 # Verify executable path
-(Get-ItemProperty "HKLM:\System\CurrentControlSet\Services\EST-Enrollment").ImagePath
+(Get-ItemProperty "HKLM:\System\CurrentControlSet\Services\ESTAutoEnroll").ImagePath
 ```
 
 **Access Denied to Certificate Store:**
@@ -765,19 +771,11 @@ echo "=== EST Client Diagnostics ==="
 echo
 
 echo "--- Configuration ---"
-est-enroll --validate-config 2>&1
+est-enroll config validate 2>&1
 echo
 
 echo "--- Connection Test ---"
-est-enroll --test-connection 2>&1
-echo
-
-echo "--- Certificate Status ---"
-est-enroll --check-cert 2>&1
-echo
-
-echo "--- Renewal Status ---"
-est-enroll --check-renewal 2>&1
+est-enroll check 2>&1
 echo
 
 echo "--- Environment ---"
@@ -806,17 +804,17 @@ tail -20 /var/log/est-client.log 2>/dev/null || echo "No log file found"
 Write-Host "=== EST Client Diagnostics ===" -ForegroundColor Cyan
 
 Write-Host "`n--- Configuration ---" -ForegroundColor Yellow
-& est-enroll.exe --validate-config
+& est-enroll.exe config validate
 
 Write-Host "`n--- Connection Test ---" -ForegroundColor Yellow
-& est-enroll.exe --test-connection
+& est-enroll.exe check
 
 Write-Host "`n--- Certificate Status ---" -ForegroundColor Yellow
 Get-ChildItem Cert:\LocalMachine\My | Where-Object {$_.FriendlyName -like "*EST*"} |
     Select-Object Subject, Thumbprint, NotAfter, @{N='DaysRemaining';E={($_.NotAfter - (Get-Date)).Days}}
 
 Write-Host "`n--- Service Status ---" -ForegroundColor Yellow
-Get-Service EST-Enrollment -ErrorAction SilentlyContinue | Select-Object Status, StartType
+Get-Service ESTAutoEnroll -ErrorAction SilentlyContinue | Select-Object Status, StartType
 
 Write-Host "`n--- Environment ---" -ForegroundColor Yellow
 Write-Host "COMPUTERNAME: $env:COMPUTERNAME"
@@ -824,7 +822,7 @@ Write-Host "USERDNSDOMAIN: $env:USERDNSDOMAIN"
 Write-Host "EST_CONFIG_PATH: $env:EST_CONFIG_PATH"
 
 Write-Host "`n--- Event Log (last 10) ---" -ForegroundColor Yellow
-Get-EventLog -LogName Application -Source EST-Enrollment -Newest 10 -ErrorAction SilentlyContinue |
+Get-EventLog -LogName Application -Source 'EST Auto-Enrollment' -Newest 10 -ErrorAction SilentlyContinue |
     Select-Object TimeGenerated, EntryType, Message
 ```
 

@@ -438,7 +438,7 @@ in the TPM.
 
 The enrollment client runs as a Windows Service for automatic background operation.
 
-**Service Name:** `EST-Enrollment` (planned)
+**Service Name:** `ESTAutoEnroll`
 
 **Service Features:**
 
@@ -767,10 +767,10 @@ est-autoenroll-service --console --config C:\ProgramData\Department of War\EST\c
 **Service Mode (production):**
 ```powershell
 # Install service
-sc.exe create EST-AutoEnroll binPath= "C:\Program Files\EST\est-autoenroll-service.exe"
+sc.exe create ESTAutoEnroll binPath= "C:\Program Files\EST\est-autoenroll-service.exe"
 
 # Start service
-sc.exe start EST-AutoEnroll
+sc.exe start ESTAutoEnroll
 ```
 
 **Logging:**
@@ -858,14 +858,14 @@ sc.exe start EST-AutoEnroll
 
 ### Configuration Validation
 
-Run the enrollment client with `--validate-config` to check for errors:
+Run the enrollment client with `config validate` to check for errors:
 
 ```powershell
 # Windows
-est-enroll.exe --validate-config
+est-enroll.exe config validate
 
 # Linux
-est-enroll --validate-config
+est-enroll config validate
 ```
 
 **Common Validation Errors:**
@@ -1022,7 +1022,7 @@ Expanded common_name: DESKTOP-ABC123.corp.contoso.com
 
    ```powershell
    # Windows
-   Get-Service EST-Enrollment
+   Get-Service ESTAutoEnroll
 
    # Linux
    systemctl status est-enrollment

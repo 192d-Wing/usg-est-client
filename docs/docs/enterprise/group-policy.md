@@ -335,7 +335,7 @@ New-GPLink -Name "EST-Service" -Target "OU=Pilot,OU=Workstations,DC=corp,DC=cont
 1. Navigate to: `Computer Configuration → Preferences → Control Panel Settings → Services`
 2. Right-click → New → Service
 3. Configure:
-   - Service name: `EST-Enrollment`
+   - Service name: `ESTAutoEnroll`
    - Startup: **Automatic**
    - Service action: **Start service**
    - Recovery:
@@ -356,8 +356,8 @@ Create scheduled task to trigger first enrollment:
    - Run whether user is logged on or not: **Checked**
    - Triggers: At system startup (delay 5 minutes)
    - Actions: Start program
-     - Program: `C:\Program Files\EST Client\est-enroll.exe`
-     - Arguments: `--enroll`
+     - Program: `C:\Windows\System32\sc.exe`
+     - Arguments: `start ESTAutoEnroll`
    - Conditions:
      - Start only if on AC power: **Unchecked**
      - Stop if switching to battery: **Unchecked**
@@ -394,7 +394,7 @@ wecutil cs est-enrollment-subscription.xml
     <QueryList>
       <Query Id="0">
         <Select Path="Application">
-          *[System[Provider[@Name='EST-Enrollment']]]
+          *[System[Provider[@Name='EST Auto-Enrollment']]]
         </Select>
       </Query>
     </QueryList>
@@ -424,7 +424,7 @@ foreach ($computer in $computers) {
         $installed = Test-Path "C:\Program Files\EST Client\est-enroll.exe"
 
         # Check service status
-        $service = Get-Service EST-Enrollment -ErrorAction SilentlyContinue
+        $service = Get-Service ESTAutoEnroll -ErrorAction SilentlyContinue
 
         # Check certificate
         $cert = Get-ChildItem Cert:\LocalMachine\My |
@@ -573,7 +573,7 @@ flowchart TB
 **EST-Service:**
 
 - Computer Config → Preferences → Services:
-  - EST-Enrollment (Automatic, Start)
+  - ESTAutoEnroll (Automatic, Start)
 - Computer Config → Preferences → Scheduled Tasks:
   - EST-Initial-Enrollment
 

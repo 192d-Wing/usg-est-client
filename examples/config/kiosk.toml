@@ -5,8 +5,8 @@
 # This is a stripped-down configuration for resource-constrained
 # devices that need basic certificate enrollment.
 #
-# est-enroll reads [server], [trust], [authentication] and the common name. The rest is for
-# the Windows service.
+# On Linux and macOS, enroll and renew with est-enroll and its options --key-file and
+# --cert-file.
 
 [server]
 # Configure via environment variable EST_SERVER_URL or set directly below

@@ -6,12 +6,13 @@ This document provides a complete reference for EST client configuration files i
 
 1. [Overview](#overview)
 2. [File Locations](#file-locations)
-3. [Complete Configuration Schema](#complete-configuration-schema)
-4. [Settings That Are Refused](#settings-that-are-refused)
-5. [Section Reference](#section-reference)
-6. [Variable Expansion](#variable-expansion)
-7. [Validation Rules](#validation-rules)
-8. [Examples by Use Case](#examples-by-use-case)
+3. [Which Program Uses What](#which-program-uses-what)
+4. [Complete Configuration Schema](#complete-configuration-schema)
+5. [Settings That Are Refused](#settings-that-are-refused)
+6. [Section Reference](#section-reference)
+7. [Variable Expansion](#variable-expansion)
+8. [Validation Rules](#validation-rules)
+9. [Examples by Use Case](#examples-by-use-case)
 
 ## Overview
 
@@ -63,8 +64,44 @@ export EST_CONFIG_PATH=/custom/path/config.toml
 ### Command Line Override
 
 ```bash
-est-enroll --config /path/to/config.toml
+est-enroll --config /path/to/config.toml config validate
 ```
+
+## Which Program Uses What
+
+| Section | Windows service | `est-enroll` |
+|---------|-----------------|--------------|
+| `[server]`, `[trust]`, `[authentication]` | Yes | Yes |
+| `[certificate]`, with `san` and `extensions` | Yes | For `enroll`. `renew` asks for the subject, names and usages of the current certificate |
+| `[certificate.key]` | Yes | No: it makes ECDSA P-384 keys |
+| `[renewal]` | Yes | `threshold_days` only |
+| `[storage]` | Yes | No: see the options below |
+
+### Files of est-enroll
+
+`enroll` and `renew` work on Linux and macOS. On Windows, use the service, which keeps the keys
+in the key store.
+
+```bash
+# Get a certificate for a new key
+est-enroll enroll --key-file /etc/est/machine.key --cert-file /etc/est/machine.pem
+
+# Renew it if it is due. With --new-key, also replace the key
+est-enroll renew --key-file /etc/est/machine.key --cert-file /etc/est/machine.pem --new-key
+```
+
+- `enroll` replaces existing files only with `--force`. `renew` does nothing before
+  `threshold_days`, except with `--force`.
+- The certificate file has the certificate first, and then the others that the server sent.
+- The key file is not encrypted. Only its owner can read a key file that `est-enroll` makes.
+- A new key is saved as `<key file>.new` before the request. If the request is pending or fails,
+  the old files stay as they are, and the same command uses the saved key again. If a run is
+  interrupted while it replaces the files, the next one finishes that.
+- `est-enroll` uses the names `<key file>.new`, `<key file>.lock` and `<certificate file>.new`
+  for itself. Do not keep other files there. The lock file stays.
+- If a file is a symbolic link, the link is replaced, not its target.
+- `renew` authenticates with the method in `[authentication]`. To use the certificate itself, set
+  `method = "client_cert"` with these two files.
 
 ## Complete Configuration Schema
 
@@ -188,7 +225,7 @@ before 3.0.0 ignored them without a message.
 | `key_usage` other than `digital_signature`, `key_encipherment`, `key_agreement` | Remove it, and set the usage in the CA profile |
 | `extended_key_usage` other than `client_auth`, `server_auth` | Remove it, and set the usage in the CA profile |
 | `renewal.check_interval_hours` other than 1, `max_retries`, `retry_delay_minutes` | Remove it: the service checks, and tries again, every hour |
-| `storage.cert_path`, `key_path`, `chain_path`, `archive_old = true` | Remove it: the service uses `windows_store` |
+| `storage.cert_path`, `key_path`, `chain_path`, `archive_old = true` | Remove it: the service uses `windows_store`, and `est-enroll` has the options `--cert-file` and `--key-file` |
 | `logging.level` other than `"info"`, `windows_event_log = false`, `path`, `json_format = true`, `max_size_mb`, `max_files` | Remove it: the service logs to the Windows Event Log and to stderr |
 | `service.start_type` other than `"automatic"`, `run_as`, `dependencies`, `health_check_port` | Set the start type, account and dependencies when you install the service |
 

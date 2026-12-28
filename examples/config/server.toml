@@ -3,8 +3,8 @@
 # Web server certificate with multiple SANs and TPM key protection
 #
 # This configuration is for servers that require TLS certificates
-# with multiple DNS names and IP addresses. It needs the Windows service: est-enroll requests
-# only the DNS names and does not use the TPM.
+# with multiple DNS names and IP addresses. It needs the Windows service: est-enroll does
+# not use the TPM.
 
 [server]
 # Configure via environment variable EST_SERVER_URL or set directly below

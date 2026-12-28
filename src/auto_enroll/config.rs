@@ -373,8 +373,8 @@ impl AutoEnrollConfig {
         );
 
         let storage = &self.storage;
-        let store = "remove it: the service uses storage.windows_store, and est-enroll saves \
-                     no files";
+        let store = "remove it: the service uses storage.windows_store, and est-enroll has the \
+                     options --cert-file and --key-file";
         refuse(
             errors,
             storage.cert_path.is_some(),

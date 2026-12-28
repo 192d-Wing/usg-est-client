@@ -6,8 +6,8 @@
 #
 # Every setting in this file has an effect in the Windows service. What this file cannot
 # configure is listed under "NOT CONFIGURED HERE" at the end: read it before you use this file
-# as evidence for a control. est-enroll reads only [server], [trust], [authentication] and the
-# common name, organization, organizational unit and SANs.
+# as evidence for a control. est-enroll uses [server], [trust], [authentication], [certificate]
+# without the key algorithm, and threshold_days.
 
 [server]
 # HTTPS is required: another URL is refused. The client adds /.well-known/est itself.
