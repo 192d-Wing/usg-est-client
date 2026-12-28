@@ -79,7 +79,7 @@ The EST Client Library is a Rust-based software library and Windows service that
 2. Automatic certificate renewal before expiration
 3. Certificate revocation checking with CRLs (library function `RevocationChecker`, called by the application; OCSP is not supported)
 4. CAC/PIV smart card integration
-5. DoD PKI certificate chain validation
+5. DoD PKI certificate chain validation (library function `DodChainValidator`, called by the application)
 6. FIPS 140-2 compliant cryptographic operations
 
 ### 2.2 System Environment
@@ -148,7 +148,7 @@ The EST Client Library is a Rust-based software library and Windows service that
          ┌───────────────────────────────────────┐
          │    DoD PKI Certificate Authority      │
          │  ┌─────────────────────────────────┐  │
-         │  │   DoD Root CA 2-6               │  │
+         │  │   DoD Root CA 3-6               │  │
          │  │   Issuing CAs                   │  │
          │  │   CRL Distribution Points       │  │
          │  │   OCSP Responders               │  │
@@ -206,7 +206,7 @@ The EST Client Library is a Rust-based software library and Windows service that
 
 6. **Certificate Receipt**
    - Receives issued certificate in PKCS#7 format
-   - Validates certificate chain to DoD Root CA
+   - Chain validation to a DoD Root CA is a library function (`DodChainValidator`). The service does not call it
    - Verifies certificate matches CSR public key
    - Revocation is not checked here. CRL checking is a library function (`RevocationChecker`). The service does not call it
 
@@ -392,7 +392,7 @@ This section maps NIST SP 800-53 Rev 5 security controls to EST Client implement
 
 **Implementation Location:**
 - Time handling: `src/logging/timestamp.rs`
-- X.509 time validation: `src/dod/validation.rs:497-541`
+- X.509 time validation: `src/validation.rs` (`check_validity_period()`)
 
 **Responsibility:** Shared (EST Client uses time, Windows OS synchronizes time)
 
@@ -516,7 +516,7 @@ retention_days = 90
 **Implementation Location:**
 - TLS configuration: `src/tls.rs`
 - FIPS cipher enforcement: `src/fips/algorithms.rs`
-- DoD PKI validation: `src/dod/validation.rs`
+- DoD PKI validation: `src/dod/validation.rs` (for certificates that the application checks; not part of the TLS connection)
 
 **Responsibility:** System
 
@@ -589,7 +589,7 @@ retention_days = 90
 - Session renegotiation follows secure renegotiation (RFC 5746)
 
 **Implementation Location:**
-- Certificate validation: `src/dod/validation.rs`
+- Certificate validation: `src/dod/validation.rs` (for certificates that the application checks; not part of the TLS connection)
 - TLS configuration: `src/tls.rs`
 
 **Responsibility:** System
@@ -743,7 +743,7 @@ retention_days = 90
 
 **Implementation:**
 - Default configuration template provided: `examples/config/default.toml`
-- Hardened configuration for DoD: `examples/config/dod-hardened.toml`
+- Hardened configuration for DoD, for the Windows service: `examples/config/dod-hardened.toml`. It sets the server, CA bundle, authentication, request, renewal and certificate store. It does not configure FIPS, DoD policy, revocation, logging or monitoring
 - Configuration documentation: `docs/windows-enrollment.md`
 - Version control of configuration schemas
 - Configuration Management Database (CMDB) entry recommended

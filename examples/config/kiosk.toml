@@ -4,6 +4,9 @@
 #
 # This is a stripped-down configuration for resource-constrained
 # devices that need basic certificate enrollment.
+#
+# est-enroll reads [server], [trust], [authentication] and the common name. The rest is for
+# the Windows service.
 
 [server]
 # Configure via environment variable EST_SERVER_URL or set directly below
@@ -11,7 +14,8 @@ url = "${EST_SERVER_URL:https://est.example.com}"
 timeout_seconds = 30
 
 [trust]
-# Use system root certificates (simpler deployment)
+# Use the Mozilla root certificates in the program (simpler deployment). The EST server then
+# needs a certificate of a public CA.
 mode = "webpki"
 
 [authentication]
@@ -25,7 +29,6 @@ common_name = "${COMPUTERNAME}"
 [certificate.key]
 # Used by the Windows service only: est-enroll ignores it and makes ECDSA P-384 keys.
 algorithm = "ecdsa-p256"
-provider = "software"
 
 [certificate.extensions]
 key_usage = ["digital_signature"]
@@ -34,11 +37,3 @@ extended_key_usage = ["client_auth"]
 [renewal]
 enabled = true
 threshold_days = 14
-check_interval_hours = 24
-
-[storage]
-cert_path = "/var/lib/est/device.pem"
-key_path = "/var/lib/est/device.key"
-
-[logging]
-level = "warn"

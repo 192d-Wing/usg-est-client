@@ -93,6 +93,14 @@ Any environment variable can be referenced. If the variable is not found, it is 
 common_name = "${MY_CUSTOM_CN}"
 ```
 
+`${VARIABLE_NAME:default}` gives a value to use if the variable is not set. The default ends
+at the first `}`:
+
+```toml
+[server]
+url = "${EST_SERVER_URL:https://est.example.com}"
+```
+
 ### Examples
 
 ```toml
@@ -416,8 +424,6 @@ Minimal configuration for resource-constrained devices.
 
 - Simple certificate with hostname only
 - No Windows-specific features
-- Low log verbosity
-- Extended check intervals to reduce overhead
 
 **Configuration:** See [kiosk.toml](../examples/config/kiosk.toml)
 
@@ -425,8 +431,7 @@ Minimal configuration for resource-constrained devices.
 
 - Uses webpki trust (simpler deployment)
 - Software key provider (no HSM required)
-- Warn-level logging only
-- 24-hour check interval (vs 6 hours for workstations)
+- Renewal 14 days before the certificate expires
 
 ### Scenario 4: Initial Bootstrap
 

@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Dependency update with breaking changes: the next release is 3.0.0. Read the
 **BREAKING** entries before upgrading, above all if you use the `validation`,
-`revocation` or `fips` feature or `BootstrapClient`, or depend on the type of the
-generated CSR key.
+`revocation`, `dod-pki` or `fips` feature or `BootstrapClient`, or depend on the type
+of the generated CSR key.
 
 Read them too if you use the bootstrap mode of `EstClient`, an `http` server URL or a
 server that redirects.
@@ -25,8 +25,8 @@ server that redirects.
 - `CertificateValidator` did not enforce all rules of RFC 5280 for certificate chains.
   It now enforces path lengths, the key usage of CAs, critical extensions, name
   constraints and certificate policies. This also applies to `EstClient`, if the check
-  is configured. What is refused now is listed under Changed. All releases from 1.0.0
-  to 2.2.0 are affected.
+  is configured, and to `DodChainValidator`. What is refused now is listed under
+  Changed. All releases from 1.0.0 to 2.2.0 are affected.
 - `RevocationChecker` (feature `revocation`) could report `Valid` from a CRL that
   was out of date, came from another issuer or did not cover the certificate. The
   issuer, its right to sign CRLs, the validity dates and the critical extensions
@@ -40,6 +40,19 @@ server that redirects.
 - `RevocationChecker` limits the servers, redirects and number of URLs for the CRLs of a
   certificate, and `BootstrapClient` limits the time and size of a response. Both need
   TLS 1.3 for `https`. The limits are listed under Changed.
+- The DoD chain validator (`DodChainValidator` and `validate_dod_certificate`,
+  feature `dod-pki`) did not verify the signatures of the certificates, so its result
+  did not show that the DoD PKI had issued a certificate. It now verifies the
+  signature of every certificate below the trust anchor with `CertificateValidator`.
+  A chain ends only at a certificate that is identical to an embedded DoD root or to
+  a root that you configured, and without a usable root no validator is created. All
+  releases from 1.0.0 to 2.2.0 are affected. If you relied on this result, validate
+  the certificates again.
+- Several DoD policy OIDs had the wrong name and assurance level (feature `dod-pki`),
+  so a policy or level that you required could be met by a certificate with a weaker
+  policy. The names and levels now follow the DoD X.509 Certificate Policy, version
+  11, and a policy counts only if every CA certificate below the trust anchor allows
+  it. All releases from 1.0.0 to 2.2.0 are affected.
 - Dependencies updated for published advisories. The minimum version in
   `Cargo.toml` is raised for the direct dependencies in this list, so users of the
   crate get them too. For the others, run `cargo update` in your
@@ -76,6 +89,16 @@ server that redirects.
 - `trust.bootstrap_fingerprint` in the configuration file can start with `sha256:`.
 - `RevocationConfig::allowed_hosts`, also in the builder: the only hosts that CRLs are
   downloaded from.
+- The DoD Root CAs 3, 4, 5 and 6 are embedded (feature `dod-pki`) and are the default
+  trust anchors of `DodChainValidator`. Roots that you supply replace them.
+  `load_dod_root_cas` returns them, and `validate_dod_chain` now validates against
+  them. Until now both always returned an error.
+- `dod::load_root_cas_from_pem` and `ValidationOptionsBuilder::trust_anchors_pem` read
+  your own roots from a PEM bundle. Every certificate in the bundle becomes a trust
+  anchor. An empty bundle or a malformed certificate is an error.
+- `DodPolicyGroup`, `DodCertificatePolicy::group` and
+  `ValidationOptionsBuilder::require_policy_group`, to require for example Medium
+  Hardware at any key strength.
 
 ### Changed
 
@@ -132,7 +155,8 @@ server that redirects.
   Certificates below it are accepted if the old root is configured, but then the dates
   and constraints of the old root count.
 - **BREAKING:** `CertificateValidator` refuses certificates and chains that it accepted
-  before. `EstClient` refuses them too, if the check is configured:
+  before. `EstClient`, if the check is configured, and `DodChainValidator` refuse them
+  too:
   - Path length: more CAs below a CA than its `pathLenConstraint` allows. Self-issued
     CAs do not count.
   - Key usage: a CA, the anchor included, whose key usage extension lacks
@@ -209,6 +233,50 @@ server that redirects.
   returns an error if the response takes longer than 30 seconds or is larger than 1 MiB,
   if the URL has a user name or password, and, with `fips`, if the TLS provider is not in
   FIPS mode.
+- **BREAKING:** The feature `dod-pki` enables `validation`. This also adds the public
+  field `validation_config` to `EstClientConfig`, for code that builds the struct with
+  all its fields.
+- **BREAKING:** `DodChainValidator` and `validate_dod_certificate` refuse what they
+  accepted before:
+  - `DodChainValidator::new` and `with_options` return an error without a usable root.
+    `with_options` also refuses a `min_assurance_level` above 2.
+  - `validate`, `validate_async` and `validate_dod_certificate` return an error for a
+    chain that `CertificateValidator` refuses. Pass the issuing CA certificates as
+    intermediates.
+  - `ValidationResult::policies` holds only the policies that count, and the required
+    policies and the assurance level are compared with these. Policy mapping is not
+    supported: a policy that a CA certificate below the anchor maps does not count.
+    Policies that do not count give a warning.
+  - With revocation checking, `validate_async` checks every certificate below the
+    anchor, self-issued ones too. If `fail_on_unknown_revocation` is off, an unknown
+    status is now in `ValidationResult::warnings`.
+- **BREAKING:** `dod::ValidationOptions` has the new public field
+  `required_policy_groups`. Code that builds the struct with all its fields must add
+  it, or use the builder.
+- **BREAKING:** The variants of `DodCertificatePolicy` and the `DOD_*` constants are
+  named after the DoD X.509 Certificate Policy, version 11. No old name is used again
+  with another meaning. `DOD_POLICY_ARC` and `Unknown` stay. The last number of the OID
+  shows what to use now:
+
+  | OID | Old variant and constant | New variant and constant | Old level | New level |
+  |-----|--------------------------|--------------------------|-----------|-----------|
+  | .10 | `PivAuth`, `DOD_PIV_AUTH` | `LegacyPivAuth`, `DOD_LEGACY_PIV_AUTH` | 1 | 0 |
+  | .17 | `CardAuth`, `DOD_CARD_AUTH` | `LegacyMediumNpe`, `DOD_LEGACY_MEDIUM_NPE` | 1 | 0 |
+  | .18 | `MediumHardware`, `DOD_MEDIUM_HARDWARE` | `LegacyMedium2048`, `DOD_LEGACY_MEDIUM_2048` | 2 | 0 |
+  | .20 | `PivAuthHardware`, `DOD_PIV_AUTH_HARDWARE` | `LegacyPivAuth2048`, `DOD_LEGACY_PIV_AUTH_2048` | 2 | 0 |
+  | .36 | `MediumAssurance`, `DOD_MEDIUM_ASSURANCE` | `MediumNpe112`, `DOD_MEDIUM_NPE_112` | 1 | 1 |
+  | .38 | `ContentSigning`, `DOD_CONTENT_SIGNING` | `MediumNpe192`, `DOD_MEDIUM_NPE_192` | 1 | 1 |
+  | .39 | `CommonAuth`, `DOD_COMMON_AUTH` | `Medium112`, `DOD_MEDIUM_112` | 1 | 1 |
+  | .42 | `HighAssurance`, `DOD_HIGH_ASSURANCE` | `MediumHardware112`, `DOD_MEDIUM_HARDWARE_112` | 3 | 2 |
+  | .44 | `Device`, `DOD_DEVICE` | `MediumHardware192`, `DOD_MEDIUM_HARDWARE_192` | 1 | 2 |
+
+  Do not only rename: check which policy you mean. To require a hardware key, use
+  `require_policy_group(DodPolicyGroup::MediumHardware)`. The other policies of the
+  document have variants too; until now they were `Unknown`.
+- **BREAKING:** `DodCertificatePolicy::assurance_level` returns 0 to 2: 2 for Medium
+  Hardware and `Admin`, 1 for Medium Software and Medium NPE, 0 for all others,
+  deprecated policies included. There is no level 3. `requires_hardware` is true only
+  for the policies with level 2.
 - **BREAKING:** RSA keys under 1024 bits are refused in certificates, CRLs and
   CSRs. With `fips`, CRL signatures are verified in the AWS-LC module, which
   refuses CRLs signed with RSA keys under 2048 bits, as it already did for
@@ -240,6 +308,10 @@ server that redirects.
   your code. A certificate that names only an OCSP responder has the status `Unknown`.
   `ocsp_checked` is always false and `ocsp_status` always `None`. `ocsp_timeout` keeps
   its name and is the timeout for CRL downloads.
+- **BREAKING:** `DodCertificatePolicy::allows_authentication`, `allows_signing` and
+  `requires_pin`, and `dod::PolicyUse` and `dod::validate_policy_for_use`. A DoD policy
+  does not say what a key may be used for: read the key usage and extended key usage
+  extensions of the certificate.
 - **BREAKING:** The implicit cargo feature `chrono`, which came from the optional
   dependency. Use `siem`.
 
@@ -256,6 +328,15 @@ server that redirects.
 - `SoftwareKeyProvider` returns an error instead of panicking if RSA signing fails.
 - The documentation of `CertificateValidator` no longer claims support for RSA-PSS
   and states the real minimum size of RSA keys.
+- No file in `examples/config` could be loaded. They all load now, and a test checks it:
+  - `${VARIABLE:default}` works in the configuration file, as `CONFIGURATION.md` says.
+    Until now such a value was left unchanged, so the server URL was refused.
+  - `trust.mode = "webpki"` works, as the documentation and the JSON schema say. Until
+    now only `web_pki` worked, which is still read. `AutoEnrollConfig::to_toml` now
+    writes `webpki`, which earlier releases do not read.
+  - `dod-hardened.toml` has only settings that the Windows service uses, and lists what it
+    does not configure. The removed sections, such as `[fips]`, `[security]` and `[dod]`,
+    never had an effect.
 
 ## [2.2.0] - 2026-07-27
 

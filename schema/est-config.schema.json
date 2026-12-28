@@ -19,8 +19,8 @@
         "url": {
           "type": "string",
           "format": "uri",
-          "pattern": "^https://",
-          "description": "EST server URL (must be HTTPS)",
+          "pattern": "^(https://|\\$\\{)",
+          "description": "EST server URL (must be HTTPS after variable expansion). Supports ${VAR} and ${VAR:default}",
           "examples": [
             "https://est.example.com"
           ]

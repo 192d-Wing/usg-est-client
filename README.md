@@ -219,6 +219,7 @@ usg-est-client = { version = "2.1", default-features = false, features = ["csr-g
 | `metrics` | ❌ | Operation metrics collection |
 | `revocation` | ❌ | CRL revocation checking (OCSP is not supported) |
 | `enveloped` | ❌ | CMS EnvelopedData decryption |
+| `dod-pki` | ❌ | Validation of certificate chains to the embedded DoD Root CAs 3 to 6 or to your own roots, and DoD certificate policies. Enables `validation`; your application has to call the validator, see the [security guide](docs/docs/security.md#example-4-dod-pki-validation-with-revocation) |
 | `fips` | ❌ | TLS and most PKI operations in the AWS-LC FIPS module, Linux only; see [what runs in the module](docs/fips-compliance.md#what-runs-in-the-module) |
 | `windows` | ❌ | Windows platform integration (CNG key provider, certificate store, DPAPI, TPM) |
 | `cli` | ❌ | Build the `est-enroll` command-line binary |
@@ -241,6 +242,7 @@ Full API documentation is available at [docs.rs/usg-est-client](https://docs.rs/
 - [`hsm`](https://docs.rs/usg-est-client/latest/usg_est_client/hsm/) - HSM integration (with `hsm` feature)
 - [`renewal`](https://docs.rs/usg-est-client/latest/usg_est_client/renewal/) - Automatic renewal (with `renewal` feature)
 - [`validation`](https://docs.rs/usg-est-client/latest/usg_est_client/validation/) - Certificate validation (with `validation` feature)
+- [`dod`](https://docs.rs/usg-est-client/latest/usg_est_client/dod/) - DoD certificate chains and policies (with `dod-pki` feature)
 - [`metrics`](https://docs.rs/usg-est-client/latest/usg_est_client/metrics/) - Metrics collection (with `metrics` feature)
 
 ## RFC 7030 Compliance
@@ -295,6 +297,7 @@ See the [`examples/`](examples/) directory for complete working examples:
 - `auto_renewal.rs` - Automatic certificate renewal (requires `renewal` feature)
 - `check_revocation.rs` - Certificate revocation checking with CRLs (requires `revocation` feature)
 - `hsm_enroll.rs` - Hardware Security Module integration (requires `hsm` and `csr-gen` features)
+- `dod_enroll.rs` - Enrollment and validation of the issued certificate against the DoD Root CAs (requires `dod-pki` and `csr-gen` features)
 
 Run an example:
 

@@ -1438,7 +1438,9 @@ tags: "stig_compliance" and stig_id: "APSC-DV-*"
 
 ### 6.1 Configuration
 
-**EST Client Configuration (dod-hardened.toml):**
+**EST Client Configuration (example only):** the configuration file of this version has no
+`[logging.syslog]` section, and a file with this section is refused. A program that uses the
+library sends syslog messages with the `siem` feature.
 ```toml
 [logging.syslog]
 enabled = true
