@@ -43,7 +43,7 @@ organization = "Example Corporation"
 dns = ["${COMPUTERNAME}.${USERDNSDOMAIN}", "${COMPUTERNAME}"]
 
 [certificate.key]
-# Use ECDSA P-256 (recommended for most use cases)
+# Used by the Windows service only: est-enroll ignores it and makes ECDSA P-384 keys.
 algorithm = "ecdsa-p256"
 provider = "software"
 

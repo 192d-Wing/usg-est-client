@@ -139,6 +139,10 @@ pub fn extract_public_key(csr_der: &[u8]) -> Result<Vec<u8>> {
 /// Returns `Ok(true)` if the signature is valid, `Ok(false)` if invalid,
 /// or an error if the CSR cannot be parsed or the algorithm is unsupported.
 ///
+/// The signature is checked over the DER encoding of the parsed CSR. A CSR that
+/// is not strict DER (for example with unsorted attributes) therefore also gives
+/// `Ok(false)`, even if its signature matches the bytes as they were received.
+///
 /// # Security
 ///
 /// This function provides cryptographic proof that the entity submitting the
@@ -153,7 +157,8 @@ pub fn verify_csr_signature(csr_der: &[u8]) -> Result<bool> {
     let csr = CertReq::from_der(csr_der)
         .map_err(|e| EstError::csr(format!("Failed to parse CSR: {}", e)))?;
 
-    // Get the data that was signed (certificationRequestInfo)
+    // Get the data that was signed (certificationRequestInfo), encoded as DER again.
+    // This equals the received bytes only if they were strict DER.
     let signed_data = csr
         .info
         .to_der()
@@ -202,9 +207,9 @@ fn verify_rsa_sha256(
     use rsa::PublicKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::signature::Verifier;
-    use sha2::{Digest, Sha256};
+    use sha2::Sha256;
 
-    // Encode SPKI to DER and parse as PublicKey
+    // Encode SPKI to DER and parse as an RSA public key
     use pkcs8::DecodePublicKey;
 
     let spki_der = spki
@@ -221,13 +226,8 @@ fn verify_rsa_sha256(
     let sig = Signature::try_from(signature)
         .map_err(|e| EstError::csr(format!("Failed to parse RSA signature: {}", e)))?;
 
-    // Hash the data
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-
-    // Verify signature
-    match verifying_key.verify(&digest, &sig) {
+    // `verify` hashes `data` itself, so it must get the message and not a digest.
+    match verifying_key.verify(data, &sig) {
         Ok(()) => Ok(true),
         Err(_) => Ok(false),
     }
@@ -244,7 +244,7 @@ fn verify_rsa_sha384(
     use rsa::PublicKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::signature::Verifier;
-    use sha2::{Digest, Sha384};
+    use sha2::Sha384;
 
     let spki_der = spki
         .to_der()
@@ -258,11 +258,7 @@ fn verify_rsa_sha384(
     let sig = Signature::try_from(signature)
         .map_err(|e| EstError::csr(format!("Failed to parse RSA signature: {}", e)))?;
 
-    let mut hasher = Sha384::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-
-    match verifying_key.verify(&digest, &sig) {
+    match verifying_key.verify(data, &sig) {
         Ok(()) => Ok(true),
         Err(_) => Ok(false),
     }
@@ -279,7 +275,7 @@ fn verify_rsa_sha512(
     use rsa::PublicKey;
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::signature::Verifier;
-    use sha2::{Digest, Sha512};
+    use sha2::Sha512;
 
     let spki_der = spki
         .to_der()
@@ -293,11 +289,7 @@ fn verify_rsa_sha512(
     let sig = Signature::try_from(signature)
         .map_err(|e| EstError::csr(format!("Failed to parse RSA signature: {}", e)))?;
 
-    let mut hasher = Sha512::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-
-    match verifying_key.verify(&digest, &sig) {
+    match verifying_key.verify(data, &sig) {
         Ok(()) => Ok(true),
         Err(_) => Ok(false),
     }
@@ -404,6 +396,64 @@ mod tests {
         assert_eq!(decoded, tls_unique);
     }
 
+    // RSA-2048 CSRs made with OpenSSL, so signer and verifier are independent.
+    const RSA_CSRS: [&[u8]; 3] = [
+        include_bytes!("../../tests/fixtures/csr/rsa2048-sha256.pem"),
+        include_bytes!("../../tests/fixtures/csr/rsa2048-sha384.pem"),
+        include_bytes!("../../tests/fixtures/csr/rsa2048-sha512.pem"),
+    ];
+
+    fn rsa_csrs_der() -> Vec<Vec<u8>> {
+        RSA_CSRS
+            .iter()
+            .map(|pem| der::pem::decode_vec(pem).unwrap().1)
+            .collect()
+    }
+
+    #[test]
+    fn test_verify_rsa_signature() {
+        for csr in rsa_csrs_der() {
+            assert!(verify_csr_signature(&csr).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_verify_rsa_detects_changed_signature() {
+        for mut csr in rsa_csrs_der() {
+            // The signature is the last field of the CSR.
+            *csr.last_mut().unwrap() ^= 0x01;
+            assert!(!verify_csr_signature(&csr).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_verify_rsa_detects_changed_subject() {
+        for mut csr in rsa_csrs_der() {
+            let at = csr.windows(8).position(|w| w == b"Test Org").unwrap();
+            csr[at] = b'B';
+            assert!(!verify_csr_signature(&csr).unwrap());
+        }
+    }
+
+    /// Both CSRs carry a valid signature, so only the key size decides.
+    #[test]
+    fn test_verify_rsa_refuses_key_under_1024_bits() {
+        let verify = |pem: &[u8]| verify_csr_signature(&der::pem::decode_vec(pem).unwrap().1);
+
+        let err = verify(include_bytes!(
+            "../../tests/fixtures/csr/rsa1016-sha256.pem"
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("RSA public key"), "got: {err}");
+
+        assert!(
+            verify(include_bytes!(
+                "../../tests/fixtures/csr/rsa1024-sha256.pem"
+            ))
+            .unwrap()
+        );
+    }
+
     // CSR signature verification tests with real CSRs
     #[cfg(feature = "csr-gen")]
     mod signature_verification_tests {
@@ -412,7 +462,7 @@ mod tests {
 
         #[test]
         fn test_extract_public_key_from_ecdsa_csr() {
-            // Generate a real ECDSA P-256 CSR
+            // Generate a real ECDSA CSR
             let (csr_der, _key_pair) = CsrBuilder::new()
                 .common_name("test.example.com")
                 .build()
@@ -429,8 +479,10 @@ mod tests {
 
         #[test]
         fn test_verify_ecdsa_p256_signature() {
-            // Generate a real ECDSA P-256 CSR (rcgen defaults to P-256)
+            // Generate a real ECDSA P-256 CSR. The builder's default is P-384.
+            let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             let (csr_der, _key_pair) = CsrBuilder::new()
+                .with_key_pair(key_pair)
                 .common_name("p256-test.example.com")
                 .organization("Test Org")
                 .san_dns("p256-test.example.com")
