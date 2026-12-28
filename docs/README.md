@@ -14,7 +14,7 @@ docs/
 │   ├── configuration.md        # Configuration guide
 │   ├── config-reference.md     # Full configuration reference
 │   ├── operations.md           # EST operations
-│   ├── revocation-guide.md     # CRL/OCSP revocation guide
+│   ├── revocation-guide.md     # CRL revocation guide
 │   ├── revocation_status.md    # Revocation implementation status
 │   ├── platform-tls.md         # TLS backend selection
 │   ├── security.md             # Security guidance

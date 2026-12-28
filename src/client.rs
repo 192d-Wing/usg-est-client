@@ -708,6 +708,11 @@ impl EstClient {
         // Validate the certificate (no intermediates - they should be in trust anchors)
         let result = validator.validate(cert, &[])?;
 
+        // Escaped, so that no text in a warning can start a new line in the log
+        for warning in &result.warnings {
+            tracing::warn!("Certificate validation: {:?}", warning);
+        }
+
         if result.is_valid {
             tracing::debug!("Certificate validation successful");
             Ok(())
@@ -1077,6 +1082,65 @@ mod tests {
             let client = EstClient::new(config).await.unwrap();
 
             assert!(client.simple_enroll_v2(&csr_der).await.is_err());
+        }
+    }
+
+    /// RFC 5280 leaves the purpose of a critical extendedKeyUsage to the caller, so the log
+    /// has to say that it was not compared.
+    #[tokio::test]
+    #[cfg(feature = "validation")]
+    async fn warnings_of_the_validation_are_logged() {
+        use crate::{EstClient, config::CertificateValidationConfig};
+        use der::DecodePem;
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let cert = |name: &str| {
+            let root = env!("CARGO_MANIFEST_DIR");
+            let path = format!("{root}/tests/fixtures/checks/p256/{name}.pem");
+            Certificate::from_pem(std::fs::read(path).unwrap()).unwrap()
+        };
+        let config = EstClientConfig::builder()
+            .server_url("https://est.example.com")
+            .unwrap()
+            .trust_any_insecure()
+            .build()
+            .unwrap();
+        let client = EstClient::new(config).await.unwrap();
+        let validation = CertificateValidationConfig {
+            trust_anchors: vec![cert("root"), cert("plain")],
+            ..CertificateValidationConfig::default()
+        };
+        for (name, warnings) in [("plain-critical", 1), ("plain", 0)] {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                client.validate_issued_certificate(&cert(name), &validation)
+            })
+            .unwrap();
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(text.lines().count(), warnings, "{name}: {text}");
+            assert_eq!(
+                text.matches("critical extended key usage").count(),
+                warnings
+            );
         }
     }
 }

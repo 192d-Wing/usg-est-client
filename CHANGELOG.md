@@ -8,11 +8,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 Dependency update with breaking changes: the next release is 3.0.0. Read the
-**BREAKING** entries before upgrading, above all if you use the `fips` feature or
-depend on the type of the generated CSR key.
+**BREAKING** entries before upgrading, above all if you use the `validation`,
+`revocation` or `fips` feature or `BootstrapClient`, or depend on the type of the
+generated CSR key.
 
 ### Security
 
+- `CertificateValidator` (feature `validation`) could accept a certificate that
+  does not chain to a configured trust anchor. A chain now ends only at a
+  certificate that is identical to a configured anchor. This also applies to the
+  check of issued certificates in `EstClient`, if it is configured. All releases
+  from 1.0.0 to 2.2.0 are affected.
+- `CertificateValidator` did not enforce all rules of RFC 5280 for certificate chains.
+  It now enforces path lengths, the key usage of CAs, critical extensions, name
+  constraints and certificate policies. This also applies to `EstClient`, if the check
+  is configured. What is refused now is listed under Changed. All releases from 1.0.0
+  to 2.2.0 are affected.
+- `RevocationChecker` (feature `revocation`) could report `Valid` from a CRL that
+  was out of date, came from another issuer or did not cover the certificate. The
+  issuer, its right to sign CRLs, the validity dates and the critical extensions
+  are now checked before a CRL is used, from the network or from the cache. A
+  cached CRL answers only for the issuer key that verified it. All releases from
+  1.0.0 to 2.2.0 are affected.
+- A malformed CRL or OCSP response could panic the calling task, and the size of
+  the response was not limited while it was read. A malformed CRL or one over 64 MiB
+  is now an error, and the OCSP code is removed. All releases from 1.0.0 to 2.2.0 are
+  affected.
+- `RevocationChecker` limits the servers, redirects and number of URLs for the CRLs of a
+  certificate, and `BootstrapClient` limits the time and size of a response. Both need
+  TLS 1.3 for `https`. The limits are listed under Changed.
 - Dependencies updated for published advisories. The minimum version in
   `Cargo.toml` is raised for the direct dependencies in this list, so users of the
   crate get them too. For the others, run `cargo update` in your
@@ -42,6 +66,11 @@ depend on the type of the generated CSR key.
   `rsa` 0.10.0, and the crate named in RUSTSEC-2024-0436 is no longer in the
   dependency tree.
 
+### Added
+
+- `RevocationConfig::allowed_hosts`, also in the builder: the only hosts that CRLs are
+  downloaded from.
+
 ### Changed
 
 - **BREAKING:** `CsrBuilder` and the helper functions built on it make ECDSA P-384
@@ -57,8 +86,94 @@ depend on the type of the generated CSR key.
   an error instead of panicking when rustls cannot choose a provider.
 - **BREAKING:** `EstError::Base64` holds `base64::DecodeError` from `base64` 0.23
   (was 0.22). Code that names this type needs `base64` 0.23.
+- **BREAKING:** Certificate chains in `CertificateValidator` end only at a
+  configured trust anchor, compared as a whole certificate. Anchors are searched
+  before the intermediates that you pass in. A configured anchor need not be
+  self-signed: an intermediate CA that is configured as an anchor ends the chain. A
+  root that was re-issued with the same name and key is not an anchor itself.
+  Certificates below it are accepted if the old root is configured, but then the dates
+  and constraints of the old root count.
+- **BREAKING:** `CertificateValidator` refuses certificates and chains that it accepted
+  before. `EstClient` refuses them too, if the check is configured:
+  - Path length: more CAs below a CA than its `pathLenConstraint` allows. Self-issued
+    CAs do not count.
+  - Key usage: a CA, the anchor included, whose key usage extension lacks
+    `keyCertSign`. A CA without the extension is still accepted.
+  - Critical extensions: a certificate below the anchor with a critical extension that
+    the validator does not process, for example critical CRL distribution points. It
+    processes basic constraints, key usage, subject alternative name, name constraints,
+    certificate policies, policy constraints, policy mappings and inhibit anyPolicy. A
+    critical extended key usage is accepted with a warning: check the purpose yourself.
+    Two extensions of the same type are refused.
+  - Name constraints: a name outside the constraints of a CA above it, the anchor
+    included. DNS names, email addresses, URIs, directory names and IP addresses are
+    compared. Refused as well is what cannot be decided, such as a URI without a host
+    below a CA with URI constraints.
+  - Policies: if a CA requires an explicit policy, the certificates below the anchor
+    need a valid policy in common. Policy mappings and inhibit anyPolicy count. A
+    malformed or empty policy extension is refused.
+  - Signatures: a certificate whose outer signature algorithm differs from the signed
+    one, parameters included, and an RSA signature from a key whose type is not
+    `rsaEncryption`, such as an RSA-PSS key.
+  - Limits: one validation stops after 100 signature checks or a fixed amount of work.
+    A chain of more than about 1.7 MB is over the limit, and so are more than about
+    8 MB of anchors and intermediates, or a certificate with 1000 names below 700 name
+    constraints. The limits cannot be changed.
+
+  With `enforce_name_constraints` or `enforce_policy_constraints` switched off, the
+  critical extensions of that check give a warning.
+- `CertificateValidator` accepts valid chains that it refused before. It tries every CA
+  certificate with the name of the issuer, so a CA with a new key under the same name is
+  found, also through the key rollover certificates of RFC 7030, section 4.1.3. Issuer
+  names match without regard to case, spaces and string type if they are ASCII; other
+  names must have the same encoding. A CA that requires an explicit policy may be
+  below a root without policies.
+- `ValidationResult::errors` starts at the anchor and ends at the end entity, and some
+  texts are new. `chain` can contain a self-issued CA that is not the anchor.
+- `EstClient` logs the warnings of the check of an issued certificate.
+- **BREAKING:** `RevocationChecker` refuses CRLs that it used before: CRLs without
+  `nextUpdate`, expired or not yet valid, larger than 64 MiB, delta and indirect
+  CRLs, CRLs for attribute certificates only, CRLs with another critical extension,
+  CRLs of another issuer, CRLs whose outer signature algorithm differs from the signed
+  one, and RSA signatures from a key whose type is not `rsaEncryption`. Issuer names
+  are compared as in `CertificateValidator`, so another encoding of an ASCII name is
+  accepted. A partitioned CRL (with an issuing distribution point) still reports a
+  listed certificate as `Revoked`, but one that it does not list is no longer `Valid`.
+  The same applies to a CRL from a distribution point that is for some reasons only. An
+  entry with the reason `removeFromCRL`, which is allowed in delta CRLs only, no longer
+  counts as `Revoked`. In all these cases the next distribution point is tried, and the
+  CRL check gives `Unknown` if none has an answer. The dates are compared with the
+  local clock without tolerance.
+
+  **`Unknown` is an error only if `RevocationConfig::fail_on_unknown` is set, and
+  it is off by default.** Set it if a certificate without a clear answer must not
+  pass. If your CA publishes only partitioned CRLs, that refuses every certificate
+  that is not listed.
+- **BREAKING:** `RevocationConfig` has the new public field `allowed_hosts`. Code that
+  builds the struct with all its fields must add it, or use the builder.
+- **BREAKING:** `RevocationChecker` limits the download of CRLs:
+  - At most 8 different URLs for each certificate.
+  - At most 3 redirects for each URL, and none from `https` to `http`. One timeout,
+    `ocsp_timeout`, covers the redirects and the whole body.
+  - An `https` server must support TLS 1.3. Plain `http` still works.
+  - No URL with a user name or password.
+  - No loopback, link-local, multicast, broadcast or unspecified address, and no host
+    name that has only such addresses. Private addresses are allowed. To use a CRL
+    server on the same machine, or to allow certain servers only, set `allowed_hosts`.
+
+  An invalid entry in `allowed_hosts` makes every check with CRLs an error, and so does
+  a TLS provider that is not in FIPS mode with the `fips` feature. This does not depend
+  on `fail_on_unknown`.
+- `RevocationCheckResult::errors` says why each distribution point gave no answer, and
+  the error of `fail_on_unknown` contains these reasons.
+- **BREAKING:** `BootstrapClient` needs a server with TLS 1.3. It returns an error if the
+  response takes longer than 30 seconds or is larger than 1 MiB, if the server redirects
+  from `https` to `http`, and if the URL has a user name or password. With `fips`, it
+  also returns one if the TLS provider is not in FIPS mode.
 - **BREAKING:** RSA keys under 1024 bits are refused in certificates, CRLs and
-  CSRs.
+  CSRs. With `fips`, CRL signatures are verified in the AWS-LC module, which
+  refuses CRLs signed with RSA keys under 2048 bits, as it already did for
+  certificates.
 - **BREAKING:** The `fips` feature moves from the AWS-LC FIPS v3 module to v4, with
   the exact pins `aws-lc-rs =1.20.0` and `aws-lc-fips-sys =0.14.6`. A project that
   pins another version of either crate cannot use `fips` with this release. The
@@ -68,16 +183,24 @@ depend on the type of the generated CSR key.
   certificates name 4.0.0.** That they cover later 4.x releases is a statement by
   AWS, not by NIST: confirm it with the contact for your ATO. See
   `docs/fips-compliance.md`.
+- With `fips`, the ECDSA signatures of CSRs are also verified in the AWS-LC module.
 - Other dependency updates: `windows` 0.62 → 0.101, `dirs` 6 → 7, `opentelemetry`,
   `opentelemetry_sdk` and `opentelemetry-prometheus` 0.32 → 0.33, `x509-cert`
   0.3.0-rc.4 → 0.3.2, `cms` 0.3.0-pre.2 → 0.3.0-rc.2, `p256` and `p384` 0.14.0-rc.12 →
   0.14.0, and compatible updates in `Cargo.lock`. The MSRV stays at 1.92.
-- CI: all GitHub Actions updated, each pinned to the commit of its release.
+- CI: all GitHub Actions updated, each pinned to the commit of its release. The
+  FIPS job also tests `revocation`, and the fuzz job also runs `fuzz_validate_chain`.
 - Release: `cosign` moves from version 2 to 3. The release keeps publishing `.sig`
   and `.pem` files, so the verification steps in the README stay the same.
 
 ### Removed
 
+- **BREAKING:** OCSP in `RevocationChecker`. It never gave an answer, because it could
+  not read a successful response. `RevocationConfig::enable_ocsp` is now false by
+  default, and with `true` every check returns an error: remove `enable_ocsp(true)` from
+  your code. A certificate that names only an OCSP responder has the status `Unknown`.
+  `ocsp_checked` is always false and `ocsp_status` always `None`. `ocsp_timeout` keeps
+  its name and is the timeout for CRL downloads.
 - **BREAKING:** The implicit cargo feature `chrono`, which came from the optional
   dependency. Use `siem`.
 
@@ -85,7 +208,15 @@ depend on the type of the generated CSR key.
 
 - `simple_enroll_v2` and `simple_reenroll_v2` refused every CSR signed with RSA,
   because `verify_csr_signature` did not recognise valid RSA signatures.
+- `verify_csr_signature` accepts ECDSA P-256 and P-384 with SHA-256, SHA-384 or
+  SHA-512. Before, each curve worked with one hash only.
+- Without `fips`, `CertificateValidator` refused every certificate chain with ECDSA
+  signatures, and `RevocationChecker` could not use CRLs with ECDSA signatures.
+  P-256 and P-384 now work with SHA-256, SHA-384 and SHA-512. With `fips`,
+  certificates stay limited to P-256 with SHA-256 and P-384 with SHA-384.
 - `SoftwareKeyProvider` returns an error instead of panicking if RSA signing fails.
+- The documentation of `CertificateValidator` no longer claims support for RSA-PSS
+  and states the real minimum size of RSA keys.
 
 ## [2.2.0] - 2026-07-27
 

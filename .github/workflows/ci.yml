@@ -95,10 +95,11 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Include `validation` so cert-chain signature verification, and `enveloped`
-      # so AES-CBC EnvelopedData decryption, are exercised through the aws-lc-rs
-      # FIPS module (against the real cert fixtures / known-answer crypto tests).
-      - run: cargo test --no-default-features --features fips,validation,enveloped --verbose
+      # Include `validation` so cert-chain signature verification, `revocation` so
+      # CRL signature verification, and `enveloped` so AES-CBC EnvelopedData
+      # decryption, are exercised through the aws-lc-rs FIPS module (against the
+      # real cert fixtures / known-answer crypto tests).
+      - run: cargo test --no-default-features --features fips,validation,revocation,enveloped --verbose
       # Verify the deprecated `fips-tls` alias still resolves to `fips`.
       - run: cargo build --no-default-features --features fips-tls
 

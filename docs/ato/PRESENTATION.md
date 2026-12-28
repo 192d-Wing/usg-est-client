@@ -93,7 +93,7 @@ Automated certificate enrollment for Department of Defense Windows systems using
 - ✅ Multi-factor capable (HTTP Basic + TLS client cert)
 - ✅ DoD PKI certificate validation
 - ✅ CAC/PIV smart card support
-- ✅ OCSP + CRL revocation checking
+- ✅ CRL revocation checking as a library function that the application calls (no OCSP)
 
 **Layer 3: Access Control**
 

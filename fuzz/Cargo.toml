@@ -9,9 +9,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+der = "0.8"
+p256 = { version = "0.14", features = ["ecdsa"] }
 
 [dependencies.usg-est-client]
 path = ".."
+features = ["validation"]
 
 # Prevent this from interfering with workspaces
 [workspace]
@@ -38,5 +41,11 @@ doc = false
 [[bin]]
 name = "fuzz_parse_pkcs7"
 path = "fuzz_targets/fuzz_parse_pkcs7.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_validate_chain"
+path = "fuzz_targets/fuzz_validate_chain.rs"
 test = false
 doc = false

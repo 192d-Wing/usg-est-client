@@ -103,16 +103,18 @@ With the `fips` feature on Linux:
 
 | Operation | Library |
 | --- | --- |
-| TLS of `EstClient` and `build_rustls_config()` | AWS-LC FIPS module |
+| TLS of `EstClient`, `BootstrapClient`, `build_rustls_config()` and CRL downloads (`revocation`). Each returns an error if the TLS provider of the process is not in FIPS mode | AWS-LC FIPS module |
 | Signature check of certificates (`validation`): RSA 2048 to 8192 bits with SHA-256/384/512, ECDSA P-256 with SHA-256, ECDSA P-384 with SHA-384 | AWS-LC FIPS module |
+| Signature check of CRLs (`revocation`): RSA 2048 to 8192 bits and ECDSA P-256 or P-384, each with SHA-256/384/512 | AWS-LC FIPS module |
+| Signature check of ECDSA CSRs: P-256 or P-384 with SHA-256/384/512 | AWS-LC FIPS module |
 | Keys and signatures of `AwsLcKeyProvider` | AWS-LC FIPS module |
 | EnvelopedData decryption (AES-128-CBC and AES-256-CBC) | AWS-LC FIPS module |
 | SHA-256 certificate fingerprints of the library | AWS-LC FIPS module |
-| Signature check of CSRs and CRLs | RustCrypto, outside the module |
+| Signature check of RSA CSRs | RustCrypto, outside the module |
 | Keys that `CsrBuilder` generates, and the CSRs signed with them | rcgen, outside the module |
 | Keys and signatures of `SoftwareKeyProvider` | RustCrypto and rcgen, outside the module |
 | Audit log encryption | RustCrypto, outside the module |
-| SHA-256 in OCSP requests, and the fingerprints that `est-enroll` prints | RustCrypto, outside the module |
+| SHA-256 of the fingerprints that `est-enroll` prints | RustCrypto, outside the module |
 
 If a key has to be generated and used inside the module, use `AwsLcKeyProvider`
 with `HsmCsrBuilder`, not `CsrBuilder`.
@@ -374,6 +376,10 @@ When validating certificates, the signature algorithm is checked:
 // - ecdsa-with-SHA1 (OID: 1.2.840.10045.4.1)
 ```
 
+With the `fips` feature, `CertificateValidator` accepts ECDSA certificate signatures
+only as P-256 with SHA-256 and P-384 with SHA-384. CRLs and CSRs can use either curve
+with SHA-256, SHA-384 or SHA-512.
+
 ## Testing and Validation
 
 ### Check FIPS Status
@@ -418,11 +424,11 @@ cargo test --features fips -- --ignored
 
 The FIPS implementation is covered by unit tests in `src/fips/`, configuration
 and algorithm-validation tests in `tests/fips/`, and — on the Linux `fips` CI
-job — the certificate signature fixtures and the EnvelopedData
+job — the certificate, CRL and CSR signature fixtures and the EnvelopedData
 known-answer tests that exercise the AWS-LC FIPS module directly. That job runs:
 
 ```bash
-cargo test --no-default-features --features fips,validation,enveloped
+cargo test --no-default-features --features fips,validation,revocation,enveloped
 ```
 
 `tests/fips_provider_test.rs` checks that both TLS builders refuse a rustls provider
@@ -513,6 +519,7 @@ For FIPS-related issues:
 - Moved from the AWS-LC FIPS v3 to the v4 module branch (`aws-lc-rs` 1.20.0,
   `aws-lc-fips-sys` 0.14.6). See [CMVP certificates](#cmvp-certificates) for the
   difference between the linked and the named module version.
+- CRL signature checks and ECDSA CSR signature checks now run in the module.
 - `build_rustls_config()` offers TLS 1.3 only.
 
 ### FIPS migration (2026-06)

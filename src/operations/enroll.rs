@@ -129,6 +129,9 @@ pub fn extract_public_key(csr_der: &[u8]) -> Result<Vec<u8>> {
 /// - **RSA with SHA-512** (1.2.840.113549.1.1.13)
 /// - **ECDSA with SHA-256** (1.2.840.10045.4.3.2)
 /// - **ECDSA with SHA-384** (1.2.840.10045.4.3.3)
+/// - **ECDSA with SHA-512** (1.2.840.10045.4.3.4)
+///
+/// ECDSA keys can be on P-256 or P-384, with any of the three hashes.
 ///
 /// # Arguments
 ///
@@ -184,11 +187,16 @@ pub fn verify_csr_signature(csr_der: &[u8]) -> Result<bool> {
         // RSA with SHA-512: 1.2.840.113549.1.1.13
         "1.2.840.113549.1.1.13" => verify_rsa_sha512(spki, &signed_data, signature_bytes),
 
-        // ECDSA with SHA-256: 1.2.840.10045.4.3.2
-        "1.2.840.10045.4.3.2" => verify_ecdsa_sha256(spki, &signed_data, signature_bytes),
-
-        // ECDSA with SHA-384: 1.2.840.10045.4.3.3
-        "1.2.840.10045.4.3.3" => verify_ecdsa_sha384(spki, &signed_data, signature_bytes),
+        // ECDSA with SHA-256, SHA-384 or SHA-512, on P-256 or P-384
+        "1.2.840.10045.4.3.2" | "1.2.840.10045.4.3.3" | "1.2.840.10045.4.3.4" => {
+            crate::ecdsa_verify::ecdsa_signature_matches(
+                csr.algorithm.oid,
+                spki,
+                &signed_data,
+                signature_bytes,
+            )
+            .map_err(|e| EstError::csr(format!("Cannot verify ECDSA signature: {}", e)))
+        }
 
         _ => Err(EstError::csr(format!(
             "Unsupported signature algorithm: {}",
@@ -290,60 +298,6 @@ fn verify_rsa_sha512(
         .map_err(|e| EstError::csr(format!("Failed to parse RSA signature: {}", e)))?;
 
     match verifying_key.verify(data, &sig) {
-        Ok(()) => Ok(true),
-        Err(_) => Ok(false),
-    }
-}
-
-/// Verify ECDSA signature with SHA-256 (typically P-256).
-fn verify_ecdsa_sha256(
-    spki: &spki::SubjectPublicKeyInfoOwned,
-    data: &[u8],
-    signature: &[u8],
-) -> Result<bool> {
-    use p256::ecdsa::signature::Verifier;
-    use p256::ecdsa::{Signature, VerifyingKey};
-
-    // Extract public key bytes from SPKI
-    let public_key_bytes = spki.subject_public_key.raw_bytes();
-
-    // Create verifying key from SEC1-encoded point bytes
-    let public_key = VerifyingKey::from_sec1_bytes(public_key_bytes)
-        .map_err(|e| EstError::csr(format!("Failed to create P-256 verifying key: {}", e)))?;
-
-    // Parse DER-encoded signature
-    let sig = Signature::from_der(signature)
-        .map_err(|e| EstError::csr(format!("Failed to parse ECDSA signature: {}", e)))?;
-
-    // Verify signature - the Verifier trait hashes the data internally
-    match public_key.verify(data, &sig) {
-        Ok(()) => Ok(true),
-        Err(_) => Ok(false),
-    }
-}
-
-/// Verify ECDSA signature with SHA-384 (typically P-384).
-fn verify_ecdsa_sha384(
-    spki: &spki::SubjectPublicKeyInfoOwned,
-    data: &[u8],
-    signature: &[u8],
-) -> Result<bool> {
-    use p384::ecdsa::signature::Verifier;
-    use p384::ecdsa::{Signature, VerifyingKey};
-
-    // Extract public key bytes from SPKI
-    let public_key_bytes = spki.subject_public_key.raw_bytes();
-
-    // Create verifying key from SEC1-encoded point bytes
-    let public_key = VerifyingKey::from_sec1_bytes(public_key_bytes)
-        .map_err(|e| EstError::csr(format!("Failed to create P-384 verifying key: {}", e)))?;
-
-    // Parse DER-encoded signature
-    let sig = Signature::from_der(signature)
-        .map_err(|e| EstError::csr(format!("Failed to parse ECDSA signature: {}", e)))?;
-
-    // Verify signature - the Verifier trait hashes the data internally
-    match public_key.verify(data, &sig) {
         Ok(()) => Ok(true),
         Err(_) => Ok(false),
     }
@@ -452,6 +406,36 @@ mod tests {
             ))
             .unwrap()
         );
+    }
+
+    /// P-256 and P-384 with SHA-256, SHA-384 and SHA-512, made with OpenSSL.
+    #[test]
+    fn test_verify_ecdsa_every_curve_and_hash() {
+        let csrs: [&[u8]; 6] = [
+            include_bytes!("../../tests/fixtures/csr/ec-p256-sha256.pem"),
+            include_bytes!("../../tests/fixtures/csr/ec-p256-sha384.pem"),
+            include_bytes!("../../tests/fixtures/csr/ec-p256-sha512.pem"),
+            include_bytes!("../../tests/fixtures/csr/ec-p384-sha256.pem"),
+            include_bytes!("../../tests/fixtures/csr/ec-p384-sha384.pem"),
+            include_bytes!("../../tests/fixtures/csr/ec-p384-sha512.pem"),
+        ];
+        for pem in csrs {
+            let (_, csr) = der::pem::decode_vec(pem).unwrap();
+            assert!(verify_csr_signature(&csr).unwrap());
+
+            // A wrong signature is `Ok(false)`, not an error.
+            let mut bad_signature = csr.clone();
+            *bad_signature.last_mut().unwrap() ^= 0x01;
+            assert!(!verify_csr_signature(&bad_signature).unwrap());
+
+            let mut bad_subject = csr;
+            let at = bad_subject
+                .windows(8)
+                .position(|w| w == b"Test Org")
+                .unwrap();
+            bad_subject[at] = b'B';
+            assert!(!verify_csr_signature(&bad_subject).unwrap());
+        }
     }
 
     // CSR signature verification tests with real CSRs

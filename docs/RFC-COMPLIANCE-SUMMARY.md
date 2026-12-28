@@ -61,7 +61,7 @@ Two optional features have framework implementations in place but require comple
    - Excellent security practices
 
 2. **Security Features**
-   - TLS 1.3 only in `EstClient` and `build_rustls_config()`
+   - TLS 1.3 only in `EstClient`, `BootstrapClient` and `build_rustls_config()`
    - Certificate validation with webpki-roots
    - Private key zeroization
    - Error message sanitization
@@ -88,7 +88,7 @@ Two optional features have framework implementations in place but require comple
    - Effort: 2 weeks
 
 2. **CSR Signature Verification** (Implemented)
-   - `verify_csr_signature()`: RSA PKCS#1 v1.5 with SHA-256/384/512, ECDSA P-256 with SHA-256 and P-384 with SHA-384
+   - `verify_csr_signature()`: RSA PKCS#1 v1.5 and ECDSA on P-256 or P-384, with SHA-256/384/512
    - Always used by `simple_enroll_v2` and `simple_reenroll_v2`, not by the first versions
    - The configuration field `verify_csr_signatures` has no effect at present
 
@@ -126,7 +126,7 @@ Two optional features have framework implementations in place but require comple
 ### Implemented Security Measures
 
 1. **Transport Security**
-   - TLS 1.3 only in `EstClient` and `build_rustls_config()`
+   - TLS 1.3 only in `EstClient`, `BootstrapClient` and `build_rustls_config()`
    - Certificate validation
    - Client certificate authentication
    - Secure credential storage (zeroize)
@@ -227,7 +227,8 @@ See [RFC-COMPLIANCE-ROADMAP.md](RFC-COMPLIANCE-ROADMAP.md) for detailed implemen
 ### Standards Compliance
 
 - ✅ RFC 7030 (EST Protocol)
-- ✅ RFC 5280 (X.509 PKI)
+- RFC 5280 (X.509 PKI): certificate path validation and CRL checking, with the limits in
+  [RFC-7030-IMPLEMENTATION-STATUS.md](RFC-7030-IMPLEMENTATION-STATUS.md)
 - ✅ RFC 2986 (PKCS#10 CSR)
 - ✅ RFC 5272 (CMC - partial)
 - ✅ FIPS 140-2 (optional feature)

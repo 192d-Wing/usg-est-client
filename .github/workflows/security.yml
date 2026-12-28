@@ -226,6 +226,7 @@ jobs:
           - fuzz_parse_pem_private_key
           - fuzz_validate_csr
           - fuzz_parse_pkcs7
+          - fuzz_validate_chain
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:

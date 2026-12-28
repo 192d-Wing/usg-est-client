@@ -227,15 +227,16 @@ This STIG (Security Technical Implementation Guide) checklist documents complian
 **Implementation:**
 
 - Full certificate chain validation to DoD Root CA
-- Revocation checking via OCSP and CRL
+- CRL checking with `RevocationChecker` (feature `revocation`). The application has to call it: the TLS connection and the enrollment do not check revocation. OCSP is not supported
 - Signature verification for all certificates
 - Validity period checking
+- Path length, key usage of CAs, critical extensions, name constraints and certificate policies. The purpose in the extended key usage is not checked
 
 **Evidence:**
 
-- Chain validation with NIST comments: [src/validation.rs](../../src/validation.rs) (IA-2, SC-23, SI-10)
+- Chain validation with NIST comments: [src/validation.rs](../../src/validation.rs) (IA-2, IA-5(2), SC-5, SC-23, SI-10), with tests in [tests/validation_checks_test.rs](../../tests/validation_checks_test.rs) and [tests/validation_limits_test.rs](../../tests/validation_limits_test.rs)
 - DoD PKI validation: [src/dod/validation.rs](../../src/dod/validation.rs)
-- Revocation checking with NIST comments: [src/revocation.rs](../../src/revocation.rs) (IA-2, SI-4, AU-2)
+- Revocation checking with NIST comments: [src/revocation.rs](../../src/revocation.rs) (IA-5(2), SC-5, SI-10)
 - DoD Root CAs: [src/dod/roots.rs](../../src/dod/roots.rs)
 - Example demonstrations:
   - Certificate chain validation: [examples/validate_chain.rs](../../examples/validate_chain.rs)
@@ -673,7 +674,7 @@ This STIG (Security Technical Implementation Guide) checklist documents complian
 
 - TLS certificates issued by DoD PKI or DoD-approved EST server
 - Full certificate chain validation to DoD Root CA
-- Revocation checking via OCSP/CRL
+- CRL checking with `RevocationChecker`, if the application calls it. OCSP is not supported
 
 **Evidence:**
 
@@ -989,10 +990,7 @@ min_tls_version = "1.2"
 min_key_size = 2048  # RSA
 min_ec_curve = "P-256"  # ECDSA
 
-# Revocation checking required
-[revocation]
-enabled = true
-require_valid = true
+# Revocation: the enrollment client does not check it, and there is no setting for it
 
 # Comprehensive audit logging
 [logging]
