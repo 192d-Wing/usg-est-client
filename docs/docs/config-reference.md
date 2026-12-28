@@ -107,7 +107,7 @@ mode = "webpki"
 ca_bundle_path = ""
 
 # Expected CA fingerprint for bootstrap mode
-# Format: "sha256:XX:XX:XX..." (colon-separated hex)
+# SHA-256, 64 hex digits, with or without colons between the bytes. "sha256:" in front is optional.
 bootstrap_fingerprint = ""
 
 # -----------------------------------------------------------------------------
@@ -327,7 +327,7 @@ proxy_password_source = ""  # "env:VAR" or "file:/path"
 |-------|------|----------|---------|-------------|
 | `mode` | string | No | "webpki" | Trust mode |
 | `ca_bundle_path` | string | Conditional | - | Required if mode="explicit" |
-| `bootstrap_fingerprint` | string | Conditional | - | Required if mode="bootstrap" |
+| `bootstrap_fingerprint` | string | Conditional | - | Required if mode="bootstrap". SHA-256 fingerprint of one CA certificate: 64 hex digits, colons and the prefix `sha256:` optional. Only this certificate is trusted, see [Bootstrap Mode](configuration.md#bootstrap-mode) |
 
 **Trust Modes:**
 

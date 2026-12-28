@@ -12,6 +12,9 @@ Dependency update with breaking changes: the next release is 3.0.0. Read the
 `revocation` or `fips` feature or `BootstrapClient`, or depend on the type of the
 generated CSR key.
 
+Read them too if you use the bootstrap mode of `EstClient`, an `http` server URL or a
+server that redirects.
+
 ### Security
 
 - `CertificateValidator` (feature `validation`) could accept a certificate that
@@ -68,6 +71,9 @@ generated CSR key.
 
 ### Added
 
+- The bootstrap mode of `EstClient` works with a token-backed client identity
+  (`client_cert_resolver`).
+- `trust.bootstrap_fingerprint` in the configuration file can start with `sha256:`.
 - `RevocationConfig::allowed_hosts`, also in the builder: the only hosts that CRLs are
   downloaded from.
 
@@ -84,6 +90,38 @@ generated CSR key.
   did. A server that supports nothing newer than TLS 1.2 is refused. The function
   no longer installs a process-wide crypto provider as a side effect, and returns
   an error instead of panicking when rustls cannot choose a provider.
+- **BREAKING:** `EstClient::new` and `build_http_client` return an error if the server URL
+  is not `https`. This includes `est-enroll --server`. The client follows redirects within
+  the same origin (scheme, host and port) only. Configure the final `https` URL of the
+  server; the log names the origin of a refused target. Only `trust_any_insecure`, which
+  is for tests, accepts `http` and other redirects.
+  `AutoEnrollConfig::to_est_client_config` requires `https` in every trust mode.
+- **BREAKING:** In bootstrap mode (`trust_bootstrap`, or `trust.mode = "bootstrap"` in the
+  configuration file), `EstClient::new` fetches the CA certificates and calls the
+  fingerprint callback. It needs the network, and returns the errors of the bootstrap.
+  The accepted certificates are the only trust anchors of the client.
+  - Accept at least one currently valid CA certificate: the root if the server sends its
+    intermediates in the TLS handshake, otherwise the issuing CA. The TLS certificate of
+    the server must come from an accepted CA and match the host name. If it comes from
+    another CA, use explicit or WebPKI trust.
+  - Create the client before the bootstrap window ends. After that, `new` returns
+    `EstError::BootstrapVerification`. A client that exists keeps working.
+  - The server must offer `/cacerts` without authentication: this request carries no
+    credentials, client certificate or additional headers.
+  - Refused are a server URL with a user name, password or query (use `http_auth`), an
+    `https` proxy with a user name or password in `HTTPS_PROXY` or `ALL_PROXY`, and a
+    response with a status other than 200 or with more than 32 certificates.
+  - The callback runs on a blocking thread. Give it a time limit if it can block. A panic
+    in it is an error.
+- **BREAKING:** `build_http_client` and `build_rustls_config` return an error for
+  `TrustAnchors::Bootstrap`. Use `EstClient::new`, or pass the CA certificates that you
+  have checked as `TrustAnchors::Explicit`.
+- **BREAKING:** `trust.bootstrap_fingerprint` must be a SHA-256 fingerprint of 64 hex
+  digits, with or without colons between the bytes. Any other text is an error in
+  `validate` and `to_est_client_config`. Enrolment and renewal need a CA certificate of
+  the server with this fingerprint: compare the value with your CA before you upgrade.
+  A new CA key has a new fingerprint. During a rollover, use `trust.mode = "explicit"`
+  with both roots.
 - **BREAKING:** `EstError::Base64` holds `base64::DecodeError` from `base64` 0.23
   (was 0.22). Code that names this type needs `base64` 0.23.
 - **BREAKING:** Certificate chains in `CertificateValidator` end only at a
@@ -166,10 +204,11 @@ generated CSR key.
   on `fail_on_unknown`.
 - `RevocationCheckResult::errors` says why each distribution point gave no answer, and
   the error of `fail_on_unknown` contains these reasons.
-- **BREAKING:** `BootstrapClient` needs a server with TLS 1.3. It returns an error if the
-  response takes longer than 30 seconds or is larger than 1 MiB, if the server redirects
-  from `https` to `http`, and if the URL has a user name or password. With `fips`, it
-  also returns one if the TLS provider is not in FIPS mode.
+- **BREAKING:** `BootstrapClient` accepts `https` URLs only, redirects included. The
+  server needs TLS 1.3; in tests, its certificate can be self-signed. The client also
+  returns an error if the response takes longer than 30 seconds or is larger than 1 MiB,
+  if the URL has a user name or password, and, with `fips`, if the TLS provider is not in
+  FIPS mode.
 - **BREAKING:** RSA keys under 1024 bits are refused in certificates, CRLs and
   CSRs. With `fips`, CRL signatures are verified in the AWS-LC module, which
   refuses CRLs signed with RSA keys under 2048 bits, as it already did for

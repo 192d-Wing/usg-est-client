@@ -107,6 +107,9 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 - Custom trust anchor configuration
 - Built-in WebPKI trust roots
 - Client certificate authentication
+- `https` server URLs only, and redirects within the same origin only (Section 3.2.1), except with
+  `trust_any_insecure()`. An enrollment request keeps its CSR with status 307 and 308 only
+- Host name check only. The `id-kp-cmcRA` alternative of Section 3.6.1 is not supported
 
 ---
 
@@ -210,16 +213,21 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 ### ✅ Bootstrap Mode (TOFU)
 
 **Status:** ✅ **COMPLETE**
-**Implementation:** [src/bootstrap.rs](../src/bootstrap.rs)
+**Implementation:** [src/bootstrap.rs](../src/bootstrap.rs), [src/bootstrap/trust.rs](../src/bootstrap/trust.rs)
 
 **Capabilities:**
 - Trust-On-First-Use certificate acquisition
 - SHA-256 fingerprint calculation
 - Out-of-band fingerprint verification support
 - Security warnings for unverified bootstrapping
-- Limits of `BootstrapClient`: TLS 1.3 for `https` URLs, 30 seconds and 1 MiB for a response, at most
-  10 redirects and none from `https` to `http`, no user name or password in the URL. An `http` URL is
-  accepted, without TLS
+- `EstClient` with `trust_bootstrap`: `/cacerts` is fetched without credentials, client certificate or
+  additional headers. Only CA certificates that the fingerprint callback accepts become trust anchors, and
+  every later request uses a new TLS session that is verified against them
+- Limits of this mode: at most 32 certificates and 1 MiB, and the accepted certificates are kept in memory only.
+  The CA key rollover certificates of Section 4.1.3 are accepted in the response, but not used to get from an old
+  CA key to a new one. See [Bootstrap Mode](docs/configuration.md#bootstrap-mode) for the servers it refuses
+- Limits of `BootstrapClient`: `https` URLs and TLS 1.3 only, redirects included, 30 seconds and 1 MiB for a
+  response, at most 10 redirects, no user name or password in the URL
 
 **RFC Reference:** RFC 7030 Section 4.1.1
 

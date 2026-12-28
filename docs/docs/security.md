@@ -150,24 +150,35 @@ for (i, fp) in fingerprints.iter().enumerate() {
 
 **3. Only proceed after verification:**
 ```rust
-// After out-of-band verification
+use x509_cert::der::{EncodePem, pem::LineEnding};
+
+// `verified` has the fingerprints that you compared. Trust no other certificate.
+let mut anchors = Vec::new();
+for (cert, fp) in ca_certs.iter().zip(&fingerprints) {
+    if verified.contains(fp) {
+        anchors.push(cert.to_pem(LineEnding::LF)?.into_bytes());
+    }
+}
+
 let config = EstClientConfig::builder()
     .server_url("https://est.example.com")?
-    .trust_explicit(ca_certs.to_pem_vec()?)
+    .trust_explicit(anchors)
     .build()?;
 ```
+
+If you have the fingerprint before you start, use `trust_bootstrap` instead: `EstClient::new` then does all
+three steps. See [Bootstrap Mode](configuration.md#bootstrap-mode) for its limits.
 
 ### Limits of `BootstrapClient`
 
 `BootstrapClient` verifies no server certificate; the fingerprints decide. It returns an error if
 
-- the server of an `https` URL does not support TLS 1.3
+- the server URL is not an `https` URL
+- the server does not support TLS 1.3
 - the whole response takes longer than 30 seconds, or is larger than 1 MiB
-- the server redirects from `https` to `http`, or more than 10 times
+- the server redirects to anything but an `https` URL, or more than 10 times
 - the server URL has a user name or password
 - with the `fips` feature, the TLS provider of the process is not in FIPS mode
-
-Use an `https` URL. An `http` URL is accepted, but then the connection has no TLS at all.
 
 ### Bootstrap Threats
 
@@ -183,16 +194,19 @@ Use an `https` URL. An `http` URL is accepted, but then the connection has no TL
 
 **Bootstrap Authentication:**
 ```rust
-// Even during bootstrap, use authentication if available
-let bootstrap_config = EstClientConfig::builder()
+// 32 bytes, from another source than the EST server
+let expected = BootstrapClient::parse_fingerprint(&std::env::var("EST_CA_FINGERPRINT")?)?;
+
+let config = EstClientConfig::builder()
     .server_url("https://est.example.com")?
-    .trust_any_insecure()  // Only during bootstrap
-    .http_auth(HttpAuth {
-        username: device_id,
-        password: device_secret,
-    })
+    .trust_bootstrap(move |fingerprint| *fingerprint == expected)
+    .http_auth(device_id, device_secret)
     .build()?;
 ```
+
+`EstClient::new` fetches and checks the CA certificates without the credentials. They are sent only to a server
+that is verified against an accepted certificate. Do not use `trust_any_insecure()` for the bootstrap: it sends the
+credentials to a server that nobody verified.
 
 ---
 
@@ -828,18 +842,22 @@ fn should_renew(cert: &Certificate) -> bool {
 The library validates URLs, but be aware:
 
 ```rust
-// ✅ HTTPS is enforced for security
+// ✅ HTTPS
 let config = EstClientConfig::builder()
     .server_url("https://est.example.com")?
     .build()?;
 
-// ⚠️ HTTP is allowed but insecure
+// ❌ HTTP: the builder accepts the URL, but EstClient::new returns an error
 let config = EstClientConfig::builder()
-    .server_url("http://est.example.com")?  // No TLS!
+    .server_url("http://est.example.com")?
     .build()?;
+assert!(EstClient::new(config).await.is_err());
 ```
 
-**Always use HTTPS in production.**
+With `trust_any_insecure()`, which is for tests only, `EstClient` accepts `http` URLs.
+
+`EstClient` follows redirects within the same origin (scheme, host and port) only, except with
+`trust_any_insecure()`. See [Server URL](configuration.md#server-url-required).
 
 ### CSR Validation
 

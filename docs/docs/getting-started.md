@@ -238,6 +238,10 @@ for (i, fp) in fingerprints.iter().enumerate() {
 // to configure the regular EstClient
 ```
 
+If you already have the fingerprint, configure the `EstClient` with `trust_bootstrap`. It fetches the CA
+certificates and trusts only those that your callback accepts, see
+[Bootstrap Mode](configuration.md#bootstrap-mode).
+
 ## Error Handling
 
 The library provides comprehensive error types:

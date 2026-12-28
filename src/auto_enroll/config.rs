@@ -141,26 +141,7 @@ impl AutoEnrollConfig {
             errors.push("server.url must use HTTPS".to_string());
         }
 
-        // Validate trust configuration
-        match self.trust.mode {
-            TrustMode::Explicit => {
-                if self.trust.ca_bundle_path.is_none() {
-                    errors.push(
-                        "trust.ca_bundle_path is required when trust.mode is 'explicit'"
-                            .to_string(),
-                    );
-                }
-            }
-            TrustMode::Bootstrap => {
-                if self.trust.bootstrap_fingerprint.is_none() {
-                    errors.push(
-                        "trust.bootstrap_fingerprint is required when trust.mode is 'bootstrap'"
-                            .to_string(),
-                    );
-                }
-            }
-            TrustMode::WebPki | TrustMode::Insecure => {}
-        }
+        self.validate_trust(&mut errors);
 
         // Validate authentication
         match self.authentication.method {
@@ -219,19 +200,50 @@ impl AutoEnrollConfig {
         }
     }
 
+    /// Validate trust configuration.
+    fn validate_trust(&self, errors: &mut Vec<String>) {
+        match self.trust.mode {
+            TrustMode::Explicit => {
+                if self.trust.ca_bundle_path.is_none() {
+                    errors.push(
+                        "trust.ca_bundle_path is required when trust.mode is 'explicit'"
+                            .to_string(),
+                    );
+                }
+            }
+            TrustMode::Bootstrap => {
+                if let Some(ref fingerprint) = self.trust.bootstrap_fingerprint {
+                    if let Err(e) = parse_bootstrap_fingerprint(fingerprint) {
+                        errors.push(e.to_string());
+                    }
+                } else {
+                    errors.push(
+                        "trust.bootstrap_fingerprint is required when trust.mode is 'bootstrap'"
+                            .to_string(),
+                    );
+                }
+            }
+            TrustMode::WebPki | TrustMode::Insecure => {}
+        }
+    }
+
     /// Convert to an EST client configuration.
     ///
     /// This creates an `EstClientConfig` that can be used with `EstClient::new()`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the configuration cannot be converted (e.g., invalid URL).
+    /// Returns an error if the configuration cannot be converted (e.g., invalid URL), or if the
+    /// server URL is not `https`.
     pub fn to_est_client_config(&self) -> Result<EstClientConfig, EstError> {
         let mut builder = EstClientConfigBuilder::new();
 
-        // Set server URL
+        // Set server URL. HTTPS is required here too: a caller can skip `validate`.
+        let url = url::Url::parse(&self.server.url)
+            .map_err(|e| EstError::config(format!("Invalid server URL: {e}")))?;
+        crate::tls::require_https(&url)?;
         builder = builder
-            .server_url(&self.server.url)
+            .server_url(&url)
             .map_err(|e| EstError::config(format!("Invalid server URL: {e}")))?;
 
         // Set CA label if present
@@ -242,33 +254,7 @@ impl AutoEnrollConfig {
         // Set timeout
         builder = builder.timeout(Duration::from_secs(self.server.timeout_seconds));
 
-        // Set trust anchors
-        builder = match self.trust.mode {
-            TrustMode::WebPki => builder.trust_webpki_roots(),
-            TrustMode::Explicit => {
-                if let Some(ref path) = self.trust.ca_bundle_path {
-                    let ca_pem =
-                        std::fs::read(path).map_err(|e| EstError::config(format!("{e}")))?;
-                    builder.trust_explicit(vec![ca_pem])
-                } else {
-                    return Err(EstError::config(
-                        "ca_bundle_path required for explicit trust",
-                    ));
-                }
-            }
-            TrustMode::Bootstrap => {
-                let expected_fp = self
-                    .trust
-                    .bootstrap_fingerprint
-                    .clone()
-                    .ok_or_else(|| EstError::config("bootstrap_fingerprint required"))?;
-                builder.trust_bootstrap(move |fp: &[u8; 32]| {
-                    let fp_hex = fp.iter().map(|b| format!("{b:02x}")).collect::<String>();
-                    fp_hex.eq_ignore_ascii_case(&expected_fp.replace(':', ""))
-                })
-            }
-            TrustMode::Insecure => builder.trust_any_insecure(),
-        };
+        builder = self.set_trust_anchors(builder)?;
 
         // Set authentication
         match self.authentication.method {
@@ -307,6 +293,38 @@ impl AutoEnrollConfig {
         builder
             .build()
             .map_err(|e| EstError::config(format!("Failed to build config: {e}")))
+    }
+
+    /// Set trust anchors.
+    fn set_trust_anchors(
+        &self,
+        builder: EstClientConfigBuilder,
+    ) -> Result<EstClientConfigBuilder, EstError> {
+        Ok(match self.trust.mode {
+            TrustMode::WebPki => builder.trust_webpki_roots(),
+            TrustMode::Explicit => {
+                if let Some(ref path) = self.trust.ca_bundle_path {
+                    let ca_pem =
+                        std::fs::read(path).map_err(|e| EstError::config(format!("{e}")))?;
+                    builder.trust_explicit(vec![ca_pem])
+                } else {
+                    return Err(EstError::config(
+                        "ca_bundle_path required for explicit trust",
+                    ));
+                }
+            }
+            TrustMode::Bootstrap => {
+                let expected_fp = self
+                    .trust
+                    .bootstrap_fingerprint
+                    .as_deref()
+                    .ok_or_else(|| EstError::config("bootstrap_fingerprint required"))?;
+                let expected_fp =
+                    parse_bootstrap_fingerprint(expected_fp).map_err(EstError::config)?;
+                builder.trust_bootstrap(move |fp: &[u8; 32]| *fp == expected_fp)
+            }
+            TrustMode::Insecure => builder.trust_any_insecure(),
+        })
     }
 
     /// Resolve the password from the configured source.
@@ -440,6 +458,32 @@ impl AutoEnrollConfig {
     }
 }
 
+/// Parse a SHA-256 fingerprint: 64 hex digits, with or without colons between the bytes, and
+/// an optional `sha256:` prefix (NIST SP 800-53 Rev 5: SI-10).
+fn parse_bootstrap_fingerprint(text: &str) -> Result<[u8; 32], &'static str> {
+    const INVALID: &str = "trust.bootstrap_fingerprint must be 64 hex digits, with or without \
+                           colons between the bytes, and may start with 'sha256:'";
+
+    let digits = match text.split_at_checked("sha256:".len()) {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("sha256:") => rest,
+        _ => text,
+    };
+    if digits.contains(':') && digits.split(':').any(|byte| byte.len() != 2) {
+        return Err(INVALID);
+    }
+    let digits = digits.replace(':', "");
+    // `from_str_radix` alone would accept a sign.
+    if digits.len() != 64 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(INVALID);
+    }
+    let mut fingerprint = [0u8; 32];
+    for (byte, pair) in fingerprint.iter_mut().zip(digits.as_bytes().chunks(2)) {
+        let pair = std::str::from_utf8(pair).map_err(|_| INVALID)?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| INVALID)?;
+    }
+    Ok(fingerprint)
+}
+
 /// EST server configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -477,8 +521,8 @@ pub struct TrustConfig {
     #[serde(default)]
     pub ca_bundle_path: Option<PathBuf>,
 
-    /// Expected CA certificate fingerprint for bootstrap mode.
-    /// Format: "sha256:AB:CD:EF:..." or just hex digits.
+    /// Expected CA certificate fingerprint (SHA-256) for bootstrap mode.
+    /// Format: "sha256:AB:CD:EF:..." or just the 64 hex digits.
     #[serde(default)]
     pub bootstrap_fingerprint: Option<String>,
 }
@@ -1699,6 +1743,67 @@ common_name = "test"
 
         let config = AutoEnrollConfig::from_toml(toml).unwrap();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_bootstrap_fingerprint_formats() {
+        let mut expected = [0xAB; 32];
+        expected[31] = 0x0C;
+        let colons = format!("{}0C", "AB:".repeat(31));
+        let plain = colons.replace(':', "");
+        for digits in [&colons, &plain] {
+            for prefix in ["", "sha256:", "SHA256:"] {
+                for text in [format!("{prefix}{digits}"), digits.to_lowercase()] {
+                    assert_eq!(parse_bootstrap_fingerprint(&text), Ok(expected), "{text}");
+                }
+            }
+        }
+        for text in [
+            String::new(),
+            "sha256:".to_string(),
+            "sha256:AB:CD".to_string(),
+            format!("sha1:{plain}"),
+            format!("{plain}00"),
+            format!("{colons}:"),
+            format!("+A{}", &plain[2..]),
+            format!("ABA:B{}", &colons[5..]),
+            format!("sha256\u{e9}{plain}"),
+            "\u{e9}".repeat(32),
+        ] {
+            assert!(parse_bootstrap_fingerprint(&text).is_err(), "{text}");
+        }
+    }
+
+    /// `to_est_client_config` checks what `validate` checks, because a caller can skip that.
+    #[test]
+    fn test_client_config_refuses_http_and_bad_fingerprint() {
+        let config = |url: &str, mode: &str, fingerprint: &str| {
+            let toml = format!(
+                "[server]\nurl = \"{url}\"\n[trust]\nmode = \"{mode}\"\n\
+                 bootstrap_fingerprint = \"{fingerprint}\"\n\
+                 [certificate]\ncommon_name = \"test\"\n"
+            );
+            AutoEnrollConfig::from_toml(&toml).unwrap()
+        };
+        let good = "0c".repeat(32);
+        for mode in ["web_pki", "bootstrap", "insecure"] {
+            let http = config("http://est.example.com", mode, &good).to_est_client_config();
+            assert!(http.unwrap_err().to_string().contains("https"), "{mode}");
+        }
+
+        let malformed = config("https://est.example.com", "bootstrap", "sha256:0C");
+        assert!(malformed.validate().is_err());
+        assert!(malformed.to_est_client_config().is_err());
+
+        let valid = config("https://est.example.com", "bootstrap", &good);
+        assert!(valid.validate().is_ok());
+        let crate::TrustAnchors::Bootstrap(bootstrap) =
+            valid.to_est_client_config().unwrap().trust_anchors
+        else {
+            panic!("no bootstrap mode");
+        };
+        assert!((bootstrap.verify_fingerprint)(&[0x0C; 32]));
+        assert!(!(bootstrap.verify_fingerprint)(&[0x0D; 32]));
     }
 
     #[test]

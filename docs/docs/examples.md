@@ -143,7 +143,6 @@ use usg_est_client::{
     EnrollmentResponse,
     EstClient,
     EstClientConfig,
-    HttpAuth,
 };
 use std::io::{self, Write};
 
@@ -179,15 +178,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Phase 2: Regular enrollment with verified CA certificates
     println!("\n=== Enrollment Phase ===");
-    let ca_pems = ca_certs.to_pem_vec()?;
+    use x509_cert::der::{EncodePem, pem::LineEnding};
+    let mut ca_pems = Vec::new();
+    for cert in &ca_certs {
+        ca_pems.push(cert.to_pem(LineEnding::LF)?.into_bytes());
+    }
 
     let config = EstClientConfig::builder()
         .server_url(server_url)?
-        .trust_explicit(ca_pems)
-        .http_auth(HttpAuth {
-            username: "device001".to_string(),
-            password: "secret".to_string(),
-        })
+        .trust_explicit(ca_pems.clone())
+        .http_auth("device001", "secret")
         .build()?;
 
     let client = EstClient::new(config).await?;

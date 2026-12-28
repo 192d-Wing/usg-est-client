@@ -13,7 +13,7 @@ readme = "README.md"
 
 [dependencies]
 # Async runtime
-tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "time"] }
 async-trait = "0.1.89"
 
 # HTTP client (rustls is default, native-tls available as optional backend)

@@ -138,6 +138,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+If you already have the fingerprint, `trust_bootstrap` of `EstClientConfig` does this inside `EstClient::new`, see
+[Bootstrap Mode](docs/docs/configuration.md#bootstrap-mode).
+
 ### Automatic Certificate Renewal
 
 ```rust
@@ -304,6 +307,7 @@ cargo run --example simple_enroll --features csr-gen
 ### TLS Configuration
 
 - **TLS 1.3 only**: `EstClient`, `BootstrapClient` and `build_rustls_config()` refuse a server that supports nothing newer than TLS 1.2, and so do CRL downloads over `https`
+- **HTTPS only**: `EstClient` and `BootstrapClient` refuse `http` server URLs. `EstClient` follows redirects within the same origin only. With `trust_any_insecure()`, which is for tests only, `EstClient` does neither
 - **Certificate validation**: Uses Mozilla's root certificates via `webpki-roots`
 - **Client authentication**: Supports mutual TLS with client certificates
 
@@ -318,7 +322,7 @@ cargo run --example simple_enroll --features csr-gen
 
 ### Bootstrap Mode
 
-⚠️ **Warning**: Bootstrap mode (`BootstrapClient`) performs **no TLS verification**. It should only be used for initial CA discovery with out-of-band fingerprint verification. It limits the time and size of a response, see [Limits of `BootstrapClient`](docs/docs/security.md#limits-of-bootstrapclient).
+⚠️ **Warning**: `BootstrapClient` performs **no TLS verification**. It should only be used for initial CA discovery with out-of-band fingerprint verification. It limits the time and size of a response, see [Limits of `BootstrapClient`](docs/docs/security.md#limits-of-bootstrapclient).
 
 ### Best Practices
 

@@ -279,6 +279,7 @@ ConfigurationChanged, PolicyViolation
 **Implementation Details**:
 - **TLS Version**: 1.3 only, in `EstClient`, `BootstrapClient`, `build_rustls_config()` and CRL downloads over `https` (RFC 7030 Section 3.3.1 requires 1.1 or later)
 - **Cipher Suites**: The TLS 1.3 suites of the rustls crypto provider
+- **Server URL and Redirects**: `EstClient` accepts `https` URLs only and follows redirects within the same origin only, except with `trust_any_insecure()` (tests: `http_server_url_is_refused_before_a_connection`, `redirect_to_another_origin_is_refused`)
 - **Hostname Verification**: Enabled by default
 - **Certificate Validation**: rustls validates the server certificate against the configured trust anchors. Its revocation is not checked
 - **testssl.sh Rating**: A+
@@ -1092,21 +1093,26 @@ ENCRYPTED-LOG-v1:<nonce>:<ciphertext>:<mac>
 
 ---
 
-#### `src/bootstrap.rs` (Bootstrap/TOFU)
-**NIST Controls**: IA-2, SI-10
+#### `src/bootstrap.rs`, `src/bootstrap/trust.rs` (Bootstrap/TOFU)
+**NIST Controls**: IA-2, IA-5(2), SC-23, SI-10
 **STIG IDs**: APSC-DV-000160, APSC-DV-003235
 **Key Functions**:
 - `BootstrapClient::fetch_and_verify()` - CA certificate bootstrap
 - `compute_fingerprint()` - SHA-256 fingerprinting
 - `parse_fingerprint()` - Fingerprint format validation
 - `verify_fingerprint()` - Out-of-band verification
+- `trust.rs:establish_trust()` - Bootstrap of `EstClient`: trust anchors from accepted fingerprints
 
 **Security Features**:
 - SHA-256 certificate fingerprinting
 - Out-of-band verification callback
 - CA label support
-- TLS 1.3 for `https` URLs, 30 seconds and 1 MiB for a response, no redirect from `https` to `http`, no user name or password in the URL
+- `BootstrapClient`: `https` URLs and TLS 1.3 only, 30 seconds and 1 MiB for a response, redirects to `https` only, no user name or password in the URL
+- `EstClient` in bootstrap mode: the first request has no credentials, client certificate or additional headers; only accepted CA certificates become trust anchors; later connections are verified against them
 - Explicit security warning in comments
+
+**Testing** (`tests/integration/tls/bootstrap_trust_test.rs`):
+- `accepted_fingerprint_gives_a_verified_client`, `refused_fingerprint_ends_the_bootstrap`, `server_without_accepted_certificate_gets_nothing`, `unusable_certificate_is_never_accepted`
 
 ---
 

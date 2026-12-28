@@ -452,6 +452,12 @@ common_name = "${COMPUTERNAME}.newdeployment.com"
 
 **Important:** After successful bootstrap, switch to `explicit` trust mode with the retrieved CA certificate. Never use `bootstrap` mode in production long-term.
 
+Only the CA certificate with this fingerprint is trusted, and the TLS certificate of the EST server has to come from it.
+When the CA gets a new key, enrollment and renewal with the old fingerprint fail as soon as the server has a
+certificate from the new key, unless the server also sends the linking certificate (NewWithOld) in the TLS handshake.
+Use `explicit` with both CA certificates in the bundle during such a change. See
+[Bootstrap Mode](configuration.md#bootstrap-mode) for the servers that bootstrap mode refuses.
+
 ## Windows Integration
 
 ### Windows Certificate Store
