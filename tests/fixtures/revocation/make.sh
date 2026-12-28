@@ -126,9 +126,17 @@ for kind in rsa p256; do
     leaf leaf-accent ca-accent "$(points $local_url/1.crl)"
     leaf leaf-ten-urls ca "$(points ldap://127.0.0.1/cn=ca $local_url/1.crl $local_url/1.crl \
         $(seq -f "$local_url/%g.crl" 2 10))"
-    leaf leaf-local-urls ca "$(points http://127.0.0.1:99999/1.crl http://0x7f.1:99999/2.crl \
-        http://2130706433:99999/3.crl http://0177.0.0.1:99999/4.crl 'http://[::ffff:127.0.0.1]:99999/5.crl' \
-        http://localhost:99999/6.crl)"
+    # Six spellings of the loopback address, which the checker has to refuse. They are plain
+    # http on purpose: CRLs are signed. Nothing is downloaded here, so S5332 does not apply.
+    local_urls=(
+        "$local_url/1.crl"
+        http://0x7f.1:99999/2.crl                  # NOSONAR
+        http://2130706433:99999/3.crl              # NOSONAR
+        http://0177.0.0.1:99999/4.crl              # NOSONAR
+        'http://[::ffff:127.0.0.1]:99999/5.crl'    # NOSONAR
+        http://localhost:99999/6.crl
+    )
+    leaf leaf-local-urls ca "$(points "${local_urls[@]}")"
     leaf leaf-user-url ca "$(points http://someone:secret@127.0.0.1:99999/1.crl)"
     leaf leaf-name-url ca "$(points http://crl.example.com:99999/1.crl)"
     leaf leaf-https-url ca "$(points https://127.0.0.1:99999/1.crl)"
