@@ -330,6 +330,11 @@ mod tests {
             }
         }
 
+        // With only one subscriber alive, `tracing` asks just the current thread whether a log
+        // statement is on. A test in another thread that gets there first would switch it off
+        // for this one too. A second subscriber makes it ask all of them.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
         for others in [0, 1, 1000] {
             let log = Log::default();
             let writer = log.clone();
