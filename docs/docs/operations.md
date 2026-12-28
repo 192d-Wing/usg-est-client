@@ -939,6 +939,11 @@ let scheduler = RenewalScheduler::new(client, renewal_config);
 // 3. Retry up to 3 times on failure
 ```
 
+The scheduler makes a new ECDSA P-384 key for each renewal (SHA-384 signature), also when
+the current certificate has another key type. There is no setting for this. If your CA
+allows only P-256, build the CSR yourself with `CsrBuilder::with_key_pair()` and call
+`simple_reenroll_v2`.
+
 ### Configuration Options
 
 The `RenewalConfig` provides fine-grained control over renewal behavior:

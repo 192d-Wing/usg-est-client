@@ -241,3 +241,65 @@ async fn test_csr_validation() {
     // Assert: Should succeed
     assert!(result.is_ok(), "simple_enroll failed: {:?}", result.err());
 }
+
+fn rsa_csr_der() -> Vec<u8> {
+    let pem = fs::read("tests/fixtures/csr/rsa2048-sha256.pem").expect("Failed to load CSR");
+    der::pem::decode_vec(&pem).expect("Valid PEM").1
+}
+
+/// The strict V2 calls check the CSR signature before they send anything. A valid
+/// RSA CSR (made with OpenSSL) must reach the server.
+#[tokio::test]
+async fn test_v2_sends_valid_rsa_csr() {
+    for operation in ["simpleenroll", "simplereenroll"] {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(format!(
+                "/.well-known/est/{operation}"
+            )))
+            .respond_with(wiremock::ResponseTemplate::new(202).insert_header("Retry-After", "60"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let config = EstClientConfig::builder()
+            .server_url(server.uri())
+            .expect("Valid URL")
+            .trust_any_insecure()
+            .build()
+            .expect("Valid config");
+        let client = EstClient::new(config)
+            .await
+            .expect("Client creation failed");
+
+        let result = if operation == "simpleenroll" {
+            client.simple_enroll_v2(&rsa_csr_der()).await
+        } else {
+            client.simple_reenroll_v2(&rsa_csr_der()).await
+        };
+        assert!(result.is_ok(), "{operation} failed: {:?}", result.err());
+    }
+}
+
+/// An RSA CSR with a changed signature is refused and never leaves the client.
+#[tokio::test]
+async fn test_v2_never_sends_rsa_csr_with_bad_signature() {
+    let server = wiremock::MockServer::start().await;
+    let config = EstClientConfig::builder()
+        .server_url(server.uri())
+        .expect("Valid URL")
+        .trust_any_insecure()
+        .build()
+        .expect("Valid config");
+    let client = EstClient::new(config)
+        .await
+        .expect("Client creation failed");
+
+    let mut csr = rsa_csr_der();
+    *csr.last_mut().unwrap() ^= 0x01;
+    assert!(client.simple_enroll_v2(&csr).await.is_err());
+    assert!(client.simple_reenroll_v2(&csr).await.is_err());
+
+    let requests = server.received_requests().await.expect("Recording is on");
+    assert!(requests.is_empty(), "the CSR was sent");
+}

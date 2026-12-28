@@ -157,6 +157,7 @@ include_ip = false     # Auto-detect local IPs
 # Key Configuration
 [certificate.key]
 # Algorithm: "ecdsa-p256", "ecdsa-p384", "rsa-2048", "rsa-3072", "rsa-4096"
+# Used by the Windows service only: est-enroll ignores it and makes ECDSA P-384 keys.
 algorithm = "ecdsa-p256"
 
 # Provider: "software", "cng", "tpm", "pkcs11"
@@ -382,7 +383,7 @@ proxy_password_source = ""  # "env:VAR" or "file:/path"
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `algorithm` | string | No | "ecdsa-p256" | Key algorithm |
+| `algorithm` | string | No | "ecdsa-p256" | Key algorithm for the keys of the Windows service. `est-enroll` ignores it and makes ECDSA P-384 keys |
 | `provider` | string | No | "software" | Key storage provider |
 | `non_exportable` | boolean | No | false | Prevent key export |
 | `attestation` | boolean | No | false | TPM attestation |

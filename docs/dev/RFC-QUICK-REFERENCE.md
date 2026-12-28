@@ -186,7 +186,7 @@ match client.simple_enroll(&csr).await {
 
 ## Security Checklist
 
-- [ ] Use TLS 1.2 or higher (enforced by default)
+- [ ] Use an EST server with TLS 1.3 (`EstClient` offers nothing older)
 - [ ] Validate server certificate (enabled by default)
 - [ ] Use client certificate authentication when possible
 - [ ] Verify CA fingerprints when using bootstrap mode

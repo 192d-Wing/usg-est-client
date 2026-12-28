@@ -23,6 +23,7 @@ password_source = "env:EST_PASSWORD"
 common_name = "${COMPUTERNAME}"
 
 [certificate.key]
+# Used by the Windows service only: est-enroll ignores it and makes ECDSA P-384 keys.
 algorithm = "ecdsa-p256"
 provider = "software"
 

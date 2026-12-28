@@ -49,8 +49,8 @@
 // --------------------------------
 // All CSRs use FIPS-approved signature algorithms:
 //
-// - ECDSA with SHA-256 (P-256 curve) - Default, recommended for most use cases
-// - ECDSA with SHA-384 (P-384 curve) - High security applications
+// - ECDSA with SHA-384 (P-384 curve) - Default of `CsrBuilder`
+// - ECDSA with SHA-256 (P-256 curve) - With a key pair from the caller
 // - RSA with SHA-256 (2048-bit minimum) - Legacy compatibility
 //
 // The `rcgen` library ensures CSR signatures are generated according to
@@ -129,7 +129,8 @@ mod builder {
     use std::net::IpAddr;
 
     use rcgen::{
-        CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, SanType,
+        CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose,
+        PKCS_ECDSA_P384_SHA384, SanType,
     };
 
     use crate::error::{EstError, Result};
@@ -154,7 +155,7 @@ mod builder {
     /// This builder generates CSRs compliant with RFC 2986 (PKCS#10). Key security
     /// features include:
     ///
-    /// - **Key Generation**: Default ECDSA P-256 key pairs using cryptographically
+    /// - **Key Generation**: Default ECDSA P-384 key pairs using cryptographically
     ///   secure random number generation via the `rcgen` library
     /// - **Subject Validation**: DN attributes are validated for proper X.500 encoding
     /// - **SAN Validation**: Subject Alternative Names are validated against their
@@ -213,11 +214,11 @@ mod builder {
         ///
         /// # Security Implementation
         ///
-        /// Creates a new CSR builder with default ECDSA P-256 key generation
+        /// Creates a new CSR builder with default ECDSA P-384 key generation
         /// parameters. The builder uses secure defaults:
         ///
-        /// - ECDSA P-256 signature algorithm (FIPS 140-2 approved)
-        /// - SHA-256 hash function (FIPS 180-4 approved)
+        /// - ECDSA P-384 signature algorithm (FIPS 140-2 approved)
+        /// - SHA-384 hash function (FIPS 180-4 approved)
         /// - Empty subject DN (must be populated before build)
         /// - No Subject Alternative Names (recommended to add at least one)
         pub fn new() -> Self {
@@ -548,7 +549,7 @@ mod builder {
             self
         }
 
-        /// Build the CSR with a new ECDSA P-256 key pair.
+        /// Build the CSR, with a new ECDSA P-384 key pair unless one was provided.
         ///
         /// Returns the DER-encoded CSR and the generated key pair.
         ///
@@ -567,11 +568,11 @@ mod builder {
         /// This method performs the following security-critical operations:
         ///
         /// 1. **Key Generation**: If no key pair was provided via `with_key_pair()`,
-        ///    generates a new ECDSA P-256 key pair using cryptographically secure
-        ///    random number generation (via `rcgen::KeyPair::generate()`).
+        ///    generates a new ECDSA P-384 key pair using cryptographically secure
+        ///    random number generation (via `rcgen::KeyPair::generate_for()`).
         ///
-        /// 2. **CSR Signing**: Signs the CSR using ECDSA with SHA-256 (FIPS 186-4
-        ///    approved algorithm).
+        /// 2. **CSR Signing**: Signs the CSR using ECDSA with SHA-384 (FIPS 186-4
+        ///    approved algorithm), or the algorithm of the provided key pair.
         ///
         /// 3. **DER Encoding**: Encodes the CSR in DER format per RFC 2986 (PKCS#10).
         ///
@@ -596,7 +597,8 @@ mod builder {
         pub fn build(self) -> Result<(Vec<u8>, KeyPair)> {
             let key_pair = match self.key_pair {
                 Some(kp) => kp,
-                None => KeyPair::generate()
+                // Named here, so that the default of rcgen cannot change the key.
+                None => KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
                     .map_err(|e| EstError::csr(format!("Failed to generate key pair: {}", e)))?,
             };
 
@@ -630,7 +632,7 @@ mod builder {
     /// # Security Controls
     ///
     /// **NIST SP 800-53 Rev 5:**
-    /// - SC-12 (Cryptographic Key Establishment) - ECDSA P-256 key generation
+    /// - SC-12 (Cryptographic Key Establishment) - ECDSA P-384 key generation
     /// - IA-5 (Authenticator Management) - Device identity binding
     ///
     /// **Application Development STIG V5R3:**
@@ -645,7 +647,7 @@ mod builder {
     /// - **SANs**: DNS name matching the common name
     /// - **Key Usage**: digitalSignature, keyEncipherment
     /// - **Extended Key Usage**: id-kp-clientAuth (TLS client authentication)
-    /// - **Key Algorithm**: ECDSA P-256 with SHA-256 (FIPS-approved)
+    /// - **Key Algorithm**: ECDSA P-384 with SHA-384 (FIPS-approved)
     ///
     /// This configuration is appropriate for IoT devices, workstations, and other
     /// clients that need to authenticate to EST servers or other TLS services.
@@ -693,7 +695,7 @@ mod builder {
     /// # Security Controls
     ///
     /// **NIST SP 800-53 Rev 5:**
-    /// - SC-12 (Cryptographic Key Establishment) - ECDSA P-256 key generation
+    /// - SC-12 (Cryptographic Key Establishment) - ECDSA P-384 key generation
     /// - IA-5 (Authenticator Management) - Server identity binding
     ///
     /// **Application Development STIG V5R3:**
@@ -707,7 +709,7 @@ mod builder {
     /// - **SANs**: DNS names for all server hostnames
     /// - **Key Usage**: digitalSignature, keyEncipherment
     /// - **Extended Key Usage**: id-kp-serverAuth (TLS server authentication)
-    /// - **Key Algorithm**: ECDSA P-256 with SHA-256 (FIPS-approved)
+    /// - **Key Algorithm**: ECDSA P-384 with SHA-384 (FIPS-approved)
     ///
     /// Modern browsers and clients require server certificates to have Subject
     /// Alternative Names (SANs). The CN alone is no longer sufficient.
@@ -1321,7 +1323,7 @@ mod hsm_csr {
     /// Generate a CSR using a software key provider.
     ///
     /// This is a convenience function for the common case of using a software
-    /// key provider with ECDSA P-256 keys.
+    /// key provider. The key, and so the algorithm, comes from the caller.
     ///
     /// # Arguments
     ///
@@ -1407,6 +1409,33 @@ mod tests {
     }
 
     // NOTE: Test code uses unwrap() deliberately - test fixtures are known valid
+
+    /// The default key is ECDSA P-384 with SHA-384, whatever rcgen's default is.
+    #[test]
+    fn test_default_key_is_p384_with_sha384() {
+        use const_oid::db::rfc5912::{ECDSA_WITH_SHA_384, ID_EC_PUBLIC_KEY, SECP_384_R_1};
+        use der::Decode;
+        use x509_cert::request::CertReq;
+
+        let csrs = [
+            CsrBuilder::new().common_name("a.example.com").build(),
+            generate_device_csr("a.example.com", None),
+            generate_server_csr("a.example.com", &["a.example.com"]),
+        ];
+        for csr in csrs {
+            let (csr_der, _key_pair) = csr.unwrap();
+            let csr = CertReq::from_der(&csr_der).unwrap();
+            let key_algorithm = &csr.info.public_key.algorithm;
+            assert_eq!(key_algorithm.oid, ID_EC_PUBLIC_KEY);
+            let curve = key_algorithm.parameters.as_ref().unwrap();
+            assert_eq!(
+                curve.decode_as::<der::asn1::ObjectIdentifier>().unwrap(),
+                SECP_384_R_1
+            );
+            assert_eq!(csr.algorithm.oid, ECDSA_WITH_SHA_384);
+            assert!(crate::operations::enroll::verify_csr_signature(&csr_der).unwrap());
+        }
+    }
 
     #[test]
     fn test_builder_all_dn_attributes() {

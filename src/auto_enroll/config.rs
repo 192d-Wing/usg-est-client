@@ -627,7 +627,9 @@ pub struct SanConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyConfig {
-    /// Key algorithm.
+    /// Key algorithm for the keys that the Windows auto-enrollment service makes.
+    ///
+    /// `est-enroll` ignores this setting and makes ECDSA P-384 keys.
     #[serde(default)]
     pub algorithm: KeyAlgorithm,
 
@@ -662,7 +664,7 @@ fn default_true() -> bool {
 /// Supported key algorithms.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum KeyAlgorithm {
-    /// ECDSA with P-256 curve (recommended).
+    /// ECDSA with P-256 curve (default of this setting).
     #[default]
     #[serde(rename = "ecdsa-p256")]
     EcdsaP256,

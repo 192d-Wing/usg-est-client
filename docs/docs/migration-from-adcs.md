@@ -468,7 +468,8 @@ Key Size: 2048
 common_name = "${COMPUTERNAME}.${USERDNSDOMAIN}"
 
 [certificate.key]
-algorithm = "ecdsa-p256"  # Or "rsa-2048" for compatibility
+algorithm = "ecdsa-p256"  # Or "rsa-2048" for compatibility. Windows service only:
+                          # est-enroll ignores it and makes ECDSA P-384 keys
 
 [certificate.extensions]
 key_usage = ["digital_signature"]

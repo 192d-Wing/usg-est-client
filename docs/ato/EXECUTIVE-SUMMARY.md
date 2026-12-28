@@ -549,6 +549,10 @@ cargo check --lib
 - 1 dependency vulnerability (RSA Marvin Attack - awaiting upstream fix)
 - 1 unmaintained dependency (`paste` crate - transitive from `cryptoki`)
 
+> **Note (2026-12-27):** This is a dated report and its findings are unchanged. RUSTSEC-2023-0071 is
+> resolved by the update to `rsa` 0.10.0, and `paste` (RUSTSEC-2024-0436) is no longer in the dependency
+> tree. Neither advisory is ignored any more in `deny.toml` or in CI.
+
 **Mitigation:**
 
 - ✅ **Q2 2026 Refactoring Sprint COMPLETED** (see [REFACTORING-SPRINT-COMPLETION.md](REFACTORING-SPRINT-COMPLETION.md))

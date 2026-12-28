@@ -58,9 +58,15 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
   - RSA with SHA-256/384/512
   - ECDSA with SHA-256 (P-256)
   - ECDSA with SHA-384 (P-384)
+- RSA keys under 1024 bits are refused
 - Public key extraction from CSRs
 - Tampering detection
-- Configuration option: `verify_csr_signatures`
+- `simple_enroll_v2` and `simple_reenroll_v2` always verify the CSR and send nothing
+  if the signature does not match. `simple_enroll` and `simple_reenroll` do not: call
+  `verify_csr_signature()` first if you need the check there
+- The configuration field `verify_csr_signatures` has no effect at present
+- The signature is checked over the DER encoding of the parsed CSR. A CSR that is not
+  strict DER is refused
 
 #### Simple Re-enrollment
 - Certificate renewal with existing client certificate
@@ -96,8 +102,8 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 **Implementation:** [src/tls.rs](../src/tls.rs)
 
 **Capabilities:**
-- Minimum TLS 1.2 enforcement (TLS 1.1 deprecated)
-- TLS 1.3 support
+- TLS 1.3 only, in `EstClient` and `build_rustls_config()`. A server that supports
+  nothing newer than TLS 1.2 is refused
 - Certificate chain validation
 - Custom trust anchor configuration
 - Built-in WebPKI trust roots
@@ -241,7 +247,8 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 **Implementation:** [src/csr.rs](../src/csr.rs)
 
 **Capabilities:**
-- ECDSA P-256/P-384 key generation
+- ECDSA key generation. The default of `CsrBuilder` is P-384 with SHA-384; for another
+  key, pass a key pair with `with_key_pair()`
 - Subject DN configuration
 - Subject Alternative Names (DNS, IP, Email, URI)
 - Key Usage and Extended Key Usage extensions
@@ -307,7 +314,7 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 |---------|-------------|--------|-------|
 | 3.2.2 | URI Path Structure | ✅ Complete | `/.well-known/est/` |
 | 3.2.3 | HTTP Authentication | ✅ Complete | Basic + TLS client cert |
-| 3.3.1 | TLS 1.1+ | ✅ Complete | TLS 1.2+ enforced |
+| 3.3.1 | TLS 1.1+ | ✅ Complete | TLS 1.3 only |
 | 3.3.2 | Client Authentication | ✅ Complete | Certificate + HTTP Basic |
 | 3.5 | Channel Binding | ✅ Complete | Challenge-based framework |
 | 4.1 | CA Certificates | ✅ Complete | Full PKCS#7 support |
@@ -379,7 +386,7 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 
 - All cryptographic operations use well-audited libraries
 - Constant-time algorithms for side-channel resistance
-- Secure defaults (TLS 1.2+, strong ciphers)
+- Secure defaults (TLS 1.3)
 - Credential zeroization on drop
 - Input validation and sanitization
 - CSR signature verification prevents unauthorized issuance
@@ -443,6 +450,7 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 - RSA-PSS
 - EdDSA (Ed25519, Ed448)
 - ECDSA with curves other than P-256/P-384
+- RSA keys under 1024 bits
 
 **Impact:** Low - unsupported algorithms are rare in EST
 
@@ -450,17 +458,19 @@ The `usg-est-client` library provides a production-ready, RFC 7030-compliant EST
 
 ## Dependencies
 
-All dependencies are stable, well-maintained crates:
+Main dependencies (`Cargo.toml` has the exact requirements). `cms` is still a
+pre-release:
 
-- `reqwest` (0.11+) - HTTP client
-- `rustls` (0.21+) - TLS implementation
-- `x509-cert` (0.2+) - X.509 certificate handling
-- `der` (0.7+) - ASN.1 DER encoding
-- `rsa` (0.9+) - RSA cryptography
-- `p256`, `p384` (0.13+) - ECDSA cryptography
-- `sha2` (0.10+) - SHA-2 hashing
-- `base64` (0.21+) - Base64 encoding
-- `rcgen` (0.11+) - CSR generation (optional)
+- `reqwest` - HTTP client
+- `rustls` (0.23.49+) - TLS implementation
+- `x509-cert` (0.3.2+) - X.509 certificate handling
+- `cms` (0.3.0-rc.2) - PKCS#7/CMS parsing
+- `der` (0.8+) - ASN.1 DER encoding
+- `rsa` (0.10+) - RSA cryptography
+- `p256`, `p384` (0.14+) - ECDSA cryptography
+- `sha2` (0.11+) - SHA-2 hashing
+- `base64` (0.23.1+) - Base64 encoding
+- `rcgen` (0.14+) - CSR generation (optional)
 - `tracing` (0.1+) - Logging
 
 **Zero dependency bloat** - all crates serve specific purposes

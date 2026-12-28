@@ -396,6 +396,7 @@ include_ip = false
 
 [certificate.key]
 # Key algorithm: "ecdsa-p256", "ecdsa-p384", "rsa-2048", "rsa-3072", "rsa-4096"
+# Used by the Windows service only: est-enroll ignores it and makes ECDSA P-384 keys.
 algorithm = "ecdsa-p256"
 
 # Key provider: "software", "cng" (Windows), "tpm", "pkcs11"

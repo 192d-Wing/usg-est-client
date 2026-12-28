@@ -10,20 +10,11 @@ EST (Enrollment over Secure Transport) is designed to provide secure certificate
 
 ## TLS Requirements
 
-### Minimum TLS Version
+### TLS Version
 
-RFC 7030 requires TLS 1.2 or higher:
-
-✅ **Supported:**
-- TLS 1.2
-- TLS 1.3
-
-❌ **Not Supported:**
-- TLS 1.0
-- TLS 1.1
-- SSL (all versions)
-
-The library enforces this automatically through rustls.
+RFC 7030 requires TLS 1.1 or later. `EstClient` and `build_rustls_config()` are stricter
+and offer TLS 1.3 only. An EST server that supports nothing newer than TLS 1.2 is refused
+in the handshake, and no setting allows an older version.
 
 ### Certificate Validation
 
@@ -206,6 +197,10 @@ let (csr_der, key_pair) = CsrBuilder::new()
 // Private key never leaves the device
 let private_key_pem = key_pair.serialize_pem();
 ```
+
+The default is an ECDSA P-384 key and a SHA-384 signature, also for the keys that
+`RenewalScheduler` and `est-enroll` make. Pass your own key pair with `with_key_pair()` if
+your CA needs another key type.
 
 **Benefits:**
 - Private key never transmitted over network
@@ -1467,7 +1462,7 @@ Before enabling revocation checking in production:
 
 Before deploying to production:
 
-- [ ] TLS 1.2+ enforced
+- [ ] EST server supports TLS 1.3
 - [ ] Server certificate validation enabled
 - [ ] No use of `trust_any_insecure()`
 - [ ] Appropriate authentication method configured

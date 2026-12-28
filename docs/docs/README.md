@@ -25,7 +25,7 @@ EST (Enrollment over Secure Transport) is a protocol defined in [RFC 7030](https
 - **RFC 7030 Compliant**: Full implementation of all mandatory and optional EST operations
 - **Async-First**: Built on tokio for modern async/await workflows
 - **Type-Safe**: Comprehensive Rust type system ensures correct usage
-- **Secure**: TLS 1.2+ with rustls, support for client certificate authentication
+- **Secure**: TLS 1.3 with rustls, support for client certificate authentication
 - **Flexible**: Bootstrap/TOFU mode, HTTP Basic auth, custom trust anchors
 - **Feature-Gated**: Optional CSR generation helpers to minimize dependencies
 - **Well-Tested**: 39+ unit tests covering all operations

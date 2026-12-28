@@ -137,7 +137,7 @@ impl SyslogMessage {
         let version = 1;
 
         // Timestamp in RFC 3339 format
-        let timestamp = format_rfc3339_timestamp();
+        let timestamp = format_rfc3339_timestamp(SystemTime::now());
 
         // PROCID (use "-" if not provided)
         let procid = self.proc_id.as_deref().unwrap_or("-");
@@ -172,11 +172,14 @@ impl SyslogMessage {
     }
 }
 
-/// Format timestamp in RFC 3339 format
-fn format_rfc3339_timestamp() -> String {
-    let now = SystemTime::now();
-    // Use chrono for RFC 3339 formatting
-    chrono::DateTime::<chrono::Utc>::from(now).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+/// Format a timestamp in RFC 3339 format, in UTC with milliseconds
+pub(super) fn format_rfc3339_timestamp(instant: SystemTime) -> String {
+    const FORMAT: &[time::format_description::BorrowedFormatItem<'_>] = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+
+    // RFC 5424 §6.2.3: NILVALUE stands for a time that cannot be obtained.
+    super::format_utc(instant, FORMAT).unwrap_or_else(|| "-".to_string())
 }
 
 /// Format structured data element

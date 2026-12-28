@@ -32,7 +32,7 @@ This guide covers building, testing, and deploying the usg-est-client library in
 | **Operating System** | Linux, macOS, Windows |
 | **Memory** | 512 MB RAM (build), 64 MB RAM (runtime) |
 | **Network** | HTTPS access to EST server |
-| **TLS** | TLS 1.2 or TLS 1.3 support |
+| **TLS** | TLS 1.3 support |
 
 ### Development Tools
 

@@ -957,4 +957,23 @@ mod tests {
         let result = decryptor.decrypt_line(plaintext).unwrap();
         assert_eq!(result, plaintext);
     }
+
+    /// A line written by release 2.2.0 (base64 0.22, aes-gcm 0.11.0) must stay
+    /// readable. A round trip within one build does not show that.
+    #[test]
+    fn test_decrypt_line_from_release_2_2_0() {
+        const LINE: &str = include_str!("../../tests/fixtures/logs/encrypted-log-v1.txt");
+
+        // Test-only key: the bytes 0x00..=0x1f, then 0x20..=0x3f.
+        let keys = LogKeys {
+            encryption_key: std::array::from_fn(|i| i as u8),
+            mac_key: std::array::from_fn(|i| (KEY_SIZE + i) as u8),
+        };
+
+        let decrypted = EncryptedLogger::decrypt_log_line(LINE.trim_end(), &keys).unwrap();
+        assert_eq!(
+            decrypted,
+            "2026-01-15T10:30:00Z [INFO] Certificate enrolled: CN=test.example.mil"
+        );
+    }
 }

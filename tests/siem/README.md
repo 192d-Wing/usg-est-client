@@ -208,7 +208,7 @@ cargo test --features siem --test integration_tests -- --ignored test_syslog_cli
 ### All Tests
 - Rust 1.70+
 - `siem` feature enabled
-- Dependencies: `serde`, `serde_json`, `chrono`, `hostname`
+- Dependencies: `serde`, `serde_json`, `time`, `hostname`
 
 ### Optional Requirements
 - **Network Tests**: Running syslog server on localhost:5514

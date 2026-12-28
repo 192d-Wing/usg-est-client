@@ -242,20 +242,16 @@ let client = EstClient::new(config).await?;
 
 ## TLS Configuration
 
-### Minimum TLS Version
+### TLS Version
 
-The library requires TLS 1.2 or higher (per RFC 7030):
-
-```rust
-// TLS 1.2 and 1.3 are automatically supported
-// TLS 1.0 and 1.1 are not supported
-```
+`EstClient` and `build_rustls_config()` offer TLS 1.3 only. RFC 7030 allows TLS 1.1 or
+later, but a server that supports nothing newer than TLS 1.2 is refused in the
+handshake. There is no setting that allows an older version.
 
 ### Cipher Suites
 
 The library uses rustls with secure defaults. Cipher suites are automatically selected based on:
 
-- TLS version negotiated
 - Server preferences
 - Security best practices
 

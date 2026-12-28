@@ -49,7 +49,7 @@ We follow coordinated disclosure. We ask reporters to:
 
 This project enforces:
 - TLS 1.3 minimum for all EST communications
-- FIPS 140-2 compliant cryptography (optional feature)
+- TLS and most PKI operations in the AWS-LC FIPS module (optional `fips` feature, Linux); see [module version and scope](../docs/fips-compliance.md#cmvp-certificates)
 - Automated dependency auditing via `cargo audit` and `cargo deny`
 - Security-focused clippy lints in CI
 - Credential sanitization in error messages
@@ -57,6 +57,4 @@ This project enforces:
 
 ## Known Accepted Risks
 
-### RSA Timing Side-Channel (RUSTSEC-2023-0071)
-
-The `rsa` crate has a known timing side-channel vulnerability (Marvin Attack) in PKCS#1 v1.5 decryption. This project uses RSA only for **signature verification**, not decryption, which limits exposure. No upstream fix is available. We monitor for updates and document this as an accepted risk in [deny.toml](../deny.toml).
+None at present. An advisory that is ignored in [deny.toml](../deny.toml) is listed here with its justification.

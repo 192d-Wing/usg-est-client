@@ -3,16 +3,17 @@
 This guide documents the FIPS 140 (Federal Information Processing Standard) compliance features of the usg-est-client for deployment on Department of Defense (DoD) networks.
 
 > **Status / accuracy note.** The crate's FIPS cryptography is provided by the
-> **aws-lc-rs FIPS module** on Linux (the `fips` feature) and the **Windows CNG
-> FIPS module** on Windows (`CngKeyProvider::new_fips`). The earlier OpenSSL FIPS
-> path has been removed. Building with `fips` links a FIPS module but is **not, by
-> itself, a CMVP-validated operating environment**: FIPS 140 validation attaches
-> to a specific module version operated per its Security Policy. Both
-> `aws-lc-rs` (`=1.17.3`) and `aws-lc-fips-sys` (`=0.13.16`) are pinned to exact
-> versions so the build cannot roll forward off a validated version — see
-> [CMVP certificates](#cmvp-certificates) below, and note that the pin on
-> `aws-lc-rs` alone would **not** constrain the module. Confirm the operating
-> conditions in the applicable Security Policy before relying on this for an ATO.
+> **AWS-LC FIPS module** (through aws-lc-rs) on Linux (the `fips` feature) and the
+> **Windows CNG FIPS module** on Windows (`CngKeyProvider::new_fips`). The earlier
+> OpenSSL FIPS path has been removed. Building with `fips` links a FIPS module but is
+> **not, by itself, a CMVP-validated operating environment**: FIPS 140 validation
+> attaches to a specific module version operated per its Security Policy. Both
+> `aws-lc-rs` (`=1.20.0`) and `aws-lc-fips-sys` (`=0.14.6`) are pinned to exact
+> versions so the build cannot move to another module version unnoticed. The linked
+> module version is **not** the one that the Security Policies name: see
+> [CMVP certificates](#cmvp-certificates) and settle this with your ATO contact.
+> Not every operation runs in the module: see
+> [What runs in the module](#what-runs-in-the-module).
 > Sections below that
 > still describe OpenSSL `openssl.cnf` setup are retained for historical reference
 > and are slated for rewrite.
@@ -42,7 +43,7 @@ When FIPS mode is enabled, the EST client:
 - Blocks non-FIPS algorithms (3DES, DES, MD5, SHA-1, RC4, etc.)
 - Validates minimum key sizes (RSA ≥2048 bits, ECC ≥256 bits)
 - Installs the FIPS rustls provider fail-closed (errors if not in FIPS mode)
-- Requires TLS 1.2 minimum (TLS 1.3 recommended)
+- Offers TLS 1.3 only, in `EstClient` and in `build_rustls_config()`
 
 ### FIPS-Approved Algorithms
 
@@ -89,37 +90,77 @@ The following algorithms are **NOT** FIPS-approved and will be rejected:
 
 ### FIPS cryptographic module
 
-- **Linux:** AWS-LC FIPS v3 module, via `aws-lc-fips-sys` pinned to `=0.13.16`.
+- **Linux:** AWS-LC FIPS v4 module, via `aws-lc-fips-sys` pinned to `=0.14.6`.
 - **Windows:** Microsoft CNG FIPS module under the "System cryptography: Use FIPS
   compliant algorithms" policy.
 
 FIPS 140 validation (CMVP) attaches to a specific module version. Confirm the
-exact CMVP-validated version for your platform before an ATO.
+version and the operating conditions for your platform before an ATO.
+
+### What runs in the module
+
+With the `fips` feature on Linux:
+
+| Operation | Library |
+| --- | --- |
+| TLS of `EstClient` and `build_rustls_config()` | AWS-LC FIPS module |
+| Signature check of certificates (`validation`): RSA 2048 to 8192 bits with SHA-256/384/512, ECDSA P-256 with SHA-256, ECDSA P-384 with SHA-384 | AWS-LC FIPS module |
+| Keys and signatures of `AwsLcKeyProvider` | AWS-LC FIPS module |
+| EnvelopedData decryption (AES-128-CBC and AES-256-CBC) | AWS-LC FIPS module |
+| SHA-256 certificate fingerprints of the library | AWS-LC FIPS module |
+| Signature check of CSRs and CRLs | RustCrypto, outside the module |
+| Keys that `CsrBuilder` generates, and the CSRs signed with them | rcgen, outside the module |
+| Keys and signatures of `SoftwareKeyProvider` | RustCrypto and rcgen, outside the module |
+| Audit log encryption | RustCrypto, outside the module |
+| SHA-256 in OCSP requests, and the fingerprints that `est-enroll` prints | RustCrypto, outside the module |
+
+If a key has to be generated and used inside the module, use `AwsLcKeyProvider`
+with `HsmCsrBuilder`, not `CsrBuilder`.
 
 ### CMVP certificates
 
-The AWS-LC FIPS **v3** module — the one this crate links on Linux — holds FIPS
-140-3 validation:
+The AWS-LC FIPS **v4** module branch, which this crate links on Linux, has two FIPS
+140-3 certificates. Both were listed as Active, with a sunset date of 2031-11-18,
+when checked on 2026-12-27:
 
 | Certificate | Linking |
 | --- | --- |
-| [#5314](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5314) | static |
-| [#5298](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5298) | dynamic |
+| [#5596](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596) | static |
+| [#5595](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5595) | dynamic |
 
-Two constraints follow from this, and both are why the dependencies are pinned
-exactly in `Cargo.toml`:
+**The linked version differs from the version in the Security Policies:**
 
-- **`aws-lc-fips-sys` carries the validated module**, not `aws-lc-rs`. `aws-lc-rs`
-  requires it only as `^0.13.16`, so pinning `aws-lc-rs` alone would leave the
-  validated module free to float across the `0.13.x` range. Pinning the lockfile
-  is also not enough on its own: consumers of this crate from crates.io resolve
-  their own dependency versions and never see it.
-- **aws-lc-rs v1.18.0 is planned to move `aws-lc-fips-sys` to the FIPS v4 branch.**
-  That is a minor version bump, so a caret requirement on `aws-lc-rs` would take
-  it silently and land the build on a different module branch.
+| | Version |
+| --- | --- |
+| Linked by `aws-lc-fips-sys` 0.14.6 | AWS-LC FIPS **4.3.0** |
+| Named in the Security Policies of #5596 and #5595 | **4.0.0** |
 
-Before changing either pin, re-confirm the module version against the Security
-Policy for the certificate above and update this section to match.
+- AWS states in its
+  [FIPS.md](https://github.com/aws/aws-lc/blob/main/crypto/fipsmodule/FIPS.md) that
+  the certificates cover later releases of the 4.x branch. This is AWS's statement.
+  The NIST documents name 4.0.0 only.
+- Ask your ATO contact to confirm that this is acceptable for your system. Of the
+  0.14.x releases of `aws-lc-fips-sys` that we inspected (0.14.0, 0.14.2, 0.14.4 and
+  0.14.6), none contains 4.0.0.
+- The Security Policies list Amazon Linux 2023 on three EC2 machine types as tested
+  environments. Other systems, including the Ubuntu runners of our CI, are not in
+  that list.
+- The previous pin (v3 branch, certificates #5314 and #5298) had the same kind of
+  difference: it linked 3.4.0, and the Security Policies name 3.1.0.
+
+The dependencies are pinned exactly in `Cargo.toml` for two reasons:
+
+- **`aws-lc-fips-sys` carries the module**, not `aws-lc-rs`. `aws-lc-rs` 1.20.0
+  requires it only as `^0.14.5`, so pinning `aws-lc-rs` alone would leave the module
+  free to float across the `0.14.x` range. Pinning the lockfile is also not enough on
+  its own: consumers of this crate from crates.io resolve their own dependency
+  versions and never see it.
+- **A minor release of `aws-lc-rs` can change the module branch.** Version 1.18.0
+  moved from the FIPS v3 to the FIPS v4 branch. rustls 0.23.44 and newer need
+  `aws-lc-rs` 1.18 or newer, so the v3 branch is no longer an option.
+
+Before changing either pin, compare the linked module version with the Security
+Policies of the certificates above again and update this section to match.
 
 See: https://csrc.nist.gov/projects/cryptographic-module-validation-program
 
@@ -129,7 +170,7 @@ Enable the `fips` feature in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-usg-est-client = { version = "0.1", features = ["fips"] }
+usg-est-client = { version = "2.2", features = ["fips"] }
 ```
 
 Or build with the feature flag:
@@ -230,7 +271,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = EstClient::new(config).await?;
 
-    // All operations now use FIPS-validated cryptography
+    // TLS now runs in the AWS-LC FIPS module (see "What runs in the module")
     let ca_certs = client.get_ca_certs().await?;
     println!("Retrieved {} CA certificates (FIPS mode)", ca_certs.len());
 
@@ -377,8 +418,15 @@ cargo test --features fips -- --ignored
 
 The FIPS implementation is covered by unit tests in `src/fips/`, configuration
 and algorithm-validation tests in `tests/fips/`, and — on the Linux `fips` CI
-job — the cert-chain verification fixtures and EnvelopedData known-answer tests
-that exercise the aws-lc-rs FIPS module directly.
+job — the certificate signature fixtures and the EnvelopedData
+known-answer tests that exercise the AWS-LC FIPS module directly. That job runs:
+
+```bash
+cargo test --no-default-features --features fips,validation,enveloped
+```
+
+`tests/fips_provider_test.rs` checks that both TLS builders refuse a rustls provider
+that is not the FIPS one.
 
 ## Troubleshooting
 
@@ -459,6 +507,13 @@ For FIPS-related issues:
 4. Contact your organization's security team
 
 ## Changelog
+
+### AWS-LC FIPS v4 (2026-12)
+
+- Moved from the AWS-LC FIPS v3 to the v4 module branch (`aws-lc-rs` 1.20.0,
+  `aws-lc-fips-sys` 0.14.6). See [CMVP certificates](#cmvp-certificates) for the
+  difference between the linked and the named module version.
+- `build_rustls_config()` offers TLS 1.3 only.
 
 ### FIPS migration (2026-06)
 

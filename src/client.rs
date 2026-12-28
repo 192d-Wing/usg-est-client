@@ -360,7 +360,10 @@ impl EstClient {
     ) -> Result<EnrollmentResultV2> {
         let csr_spki = extract_public_key(csr_der)?;
         if !verify_csr_signature(csr_der)? {
-            return Err(EstError::csr("CSR proof-of-possession validation failed"));
+            return Err(EstError::csr(
+                "CSR proof-of-possession validation failed: the signature does not match \
+                 the DER encoding of the request",
+            ));
         }
 
         let body = encode_csr(csr_der)?;

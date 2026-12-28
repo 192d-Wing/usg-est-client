@@ -210,14 +210,14 @@ If connecting to legacy servers requiring old TLS versions:
 - rustls only supports TLS 1.2 and 1.3
 - native-tls may support TLS 1.0/1.1 depending on OS configuration
 
-**Note**: EST (RFC 7030) requires TLS 1.2 minimum, so this shouldn't affect EST operations.
+**Note**: `EstClient` offers TLS 1.3 only, whatever the backend supports. An EST server without TLS 1.3 cannot be used.
 
 ## Security Considerations
 
 1. **Prefer rustls** for new deployments unless specific requirements mandate native-tls
 2. **Keep dependencies updated** - both rustls and OpenSSL receive security updates
 3. **Use explicit trust anchors** for EST server connections when possible
-4. **Avoid TLS 1.0/1.1** - EST requires TLS 1.2+ anyway
+4. **Use TLS 1.3 on the EST server** - `EstClient` offers nothing older
 
 ## References
 
