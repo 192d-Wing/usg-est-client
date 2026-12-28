@@ -248,6 +248,25 @@ fn apply_default_headers(
     builder.default_headers(headers)
 }
 
+/// The process-default rustls crypto provider, or aws-lc-rs if none is installed.
+///
+/// Unlike `ClientConfig::builder()` this does not panic when no default can be
+/// chosen from the crate features, and it installs nothing process-wide.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+}
+
+/// Start a rustls client configuration that offers TLS 1.3 only.
+///
+/// Returns an error if the crypto provider has no TLS 1.3 cipher suite.
+fn tls13_config_builder() -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>> {
+    ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| EstError::tls(format!("Crypto provider does not support TLS 1.3: {}", e)))
+}
+
 /// Build an owned rustls `ClientConfig` (TLS 1.3 only) for the preconfigured-TLS
 /// transport path: trust anchors from `config`, plus either a token-backed
 /// client-certificate `resolver` or no client authentication.
@@ -258,8 +277,8 @@ fn build_rustls_client_config(
     config: &EstClientConfig,
     resolver: Option<Arc<dyn rustls::client::ResolvesClientCert>>,
 ) -> Result<ClientConfig> {
-    // Fail closed: require the FIPS provider before building (the builder uses the
-    // process-default crypto provider).
+    // Fail closed: require the FIPS provider before building (`crypto_provider`
+    // takes the process default).
     #[cfg(feature = "fips")]
     crate::fips_tls::install_fips_provider()?;
 
@@ -282,8 +301,7 @@ fn build_rustls_client_config(
 
     // SC-8 / NIST SP 800-52r2: TLS 1.3 only (parity with the reqwest path's
     // `min_tls_version(TLS_1_3)`).
-    let builder = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(root_store);
+    let builder = tls13_config_builder()?.with_root_certificates(root_store);
 
     let mut tls_config = match resolver {
         Some(resolver) => builder.with_client_cert_resolver(resolver),
@@ -301,15 +319,25 @@ fn build_rustls_client_config(
 ///
 /// This is used when we need more control over TLS, such as for
 /// channel binding or certificate fingerprinting.
+///
+/// The configuration offers TLS 1.3 only, like the client itself: a server that
+/// supports nothing newer than TLS 1.2 is refused in the handshake. It uses the
+/// process-default rustls crypto provider, or aws-lc-rs if none is installed.
+///
+/// # Errors
+///
+/// Returns an error if a trust anchor or the client identity cannot be used, or
+/// if the crypto provider does not support TLS 1.3.
 pub fn build_rustls_config(config: &EstClientConfig) -> Result<Arc<ClientConfig>> {
     // Fail closed: install + require the FIPS provider before building the config
-    // (ClientConfig::builder() uses the process-default crypto provider).
+    // (`crypto_provider` takes the process default).
     #[cfg(feature = "fips")]
     crate::fips_tls::install_fips_provider()?;
 
     let root_store = build_root_store(&config.trust_anchors)?;
 
-    let builder = ClientConfig::builder().with_root_certificates(root_store);
+    // SC-8 / NIST SP 800-52r2: TLS 1.3 only, as on the client's own paths.
+    let builder = tls13_config_builder()?.with_root_certificates(root_store);
 
     let tls_config = if let Some(ref identity) = config.client_identity {
         let (certs, key) = parse_client_identity(identity)?;
@@ -633,9 +661,8 @@ Ur9b5dTSP0o0tErOk85mFlPR7Lwtmg==
     /// A resolver-only config builds a client via the preconfigured-rustls path.
     #[test]
     fn build_http_client_accepts_resolver() {
-        // The preconfigured ClientConfig builder uses the process-default crypto
-        // provider; install one for the test (non-FIPS aws-lc-rs).
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // No process-default provider is installed here: `crypto_provider` falls
+        // back to aws-lc-rs.
         let config = config_with(None, Some(Arc::new(StubResolver)));
         assert!(build_http_client(&config).is_ok());
     }
@@ -645,10 +672,31 @@ Ur9b5dTSP0o0tErOk85mFlPR7Lwtmg==
     /// build a config that rejects every server.
     #[test]
     fn resolver_rejects_insecure_trust() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut config = config_with(None, Some(Arc::new(StubResolver)));
         config.trust_anchors = TrustAnchors::InsecureAcceptAny;
         let err = build_http_client(&config).unwrap_err();
         assert!(err.to_string().contains("explicit or WebPKI"), "got: {err}");
+    }
+
+    /// The ClientHello of `build_rustls_config` offers TLS 1.3 and nothing older,
+    /// for both kinds of trust anchor.
+    #[test]
+    fn build_rustls_config_offers_only_tls13() {
+        let ca = include_bytes!("../tests/fixtures/certs/ca.pem").to_vec();
+        for trust_anchors in [TrustAnchors::WebPki, TrustAnchors::Explicit(vec![ca])] {
+            let config = EstClientConfig {
+                trust_anchors,
+                ..EstClientConfig::default()
+            };
+            let tls = build_rustls_config(&config).unwrap();
+            let name = rustls::pki_types::ServerName::try_from("est.example.com").unwrap();
+            let mut conn = rustls::ClientConnection::new(tls, name).unwrap();
+            let mut hello = Vec::new();
+            conn.write_tls(&mut hello).unwrap();
+
+            // RFC 8446 §4.2.1: supported_versions (43), 3 bytes, one version, 0x0304.
+            let only_tls13 = [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04];
+            assert!(hello.windows(only_tls13.len()).any(|w| w == only_tls13));
+        }
     }
 }
